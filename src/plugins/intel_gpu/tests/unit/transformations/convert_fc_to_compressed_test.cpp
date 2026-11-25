@@ -24,10 +24,13 @@
 
 #include "plugin/transformations/convert_fc_to_compressed.hpp"
 #include "plugin/transformations/repack_gguf_weights.hpp"
+#include "plugin/transformations/repack_gguf_moe_weights.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
+#include "ov_ops/moe_compressed.hpp"
 
 #include <array>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <vector>
@@ -146,6 +149,254 @@ TEST(GGUFRepack, LeavesIneligibleWeightsUnchanged) {
         repack.register_pass<RepackGGUFWeightsShuffle>();
         repack.run_passes(graph);
         EXPECT_EQ(fc->get_input_node_shared_ptr(1), raw);
+    }
+}
+
+TEST(GGUFMoERepack, PreservesExpertLayoutAndIsIdempotent) {
+    using MOECompressed = ov::op::internal::MOECompressed;
+    const std::vector<std::array<ov::element::Type, 3>> formats = {
+        {ov::element::gguf_q4_k, ov::element::gguf_q4_k, ov::element::gguf_q4_k},
+        {ov::element::gguf_q5_k, ov::element::gguf_q5_k, ov::element::gguf_q5_k},
+        {ov::element::gguf_q6_k, ov::element::gguf_q6_k, ov::element::gguf_q6_k},
+        {ov::element::gguf_q4_k, ov::element::gguf_q5_k, ov::element::gguf_q6_k},
+    };
+    for (size_t scenario = 0; scenario < formats.size() * 2; ++scenario) {
+        const auto& routed_types = formats[scenario / 2];
+        const bool has_shared = scenario % 2 != 0;
+        SCOPED_TRACE(routed_types[0].get_type_name());
+        SCOPED_TRACE(has_shared);
+        auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 512});
+        auto routing = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1});
+        auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, 1});
+        auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{2, 0, 1});
+        ov::OutputVector inputs{hidden, routing, indices};
+        std::vector<std::shared_ptr<ov::op::v0::Constant>> raw_weights;
+        std::vector<std::vector<uint8_t>> payloads;
+        for (const ov::Shape& shape : {ov::Shape{2, 256, 512}, ov::Shape{2, 256, 512}, ov::Shape{2, 512, 256}}) {
+            const auto type = routed_types[raw_weights.size()];
+            std::vector<uint8_t> payload(shape[0] * shape[1] * (shape[2] / type.block_elem_count()) * type.block_byte_size());
+            for (size_t index = 0; index < payload.size(); ++index) {
+                payload[index] = static_cast<uint8_t>((index * 37 + index / 97 + inputs.size()) % 256);
+            }
+            auto raw = std::make_shared<ov::op::v0::Constant>(type, shape, payload.data());
+            raw->get_rt_info()["gguf_ext_source"] = std::string("fixture.gguf");
+            raw->get_rt_info()["gguf_ext_source_path"] = std::string("fixture.gguf");
+            raw->get_rt_info()["gguf_ext_offset"] = uint64_t{32};
+            raw->get_rt_info()["gguf_ext_size"] = static_cast<uint64_t>(payload.size());
+            inputs.insert(inputs.end(), {raw, absent, absent});
+            raw_weights.push_back(raw);
+            payloads.push_back(std::move(payload));
+        }
+        for (const ov::Shape& shape : has_shared ? std::vector<ov::Shape>{{256, 512}, {256, 512}, {512, 256}}
+                               : std::vector<ov::Shape>{}) {
+            const auto shared_type = ov::element::gguf_q8_0;
+            std::vector<uint8_t> payload(shape[0] * (shape[1] / shared_type.block_elem_count()) * shared_type.block_byte_size());
+            for (size_t index = 0; index < payload.size(); ++index) {
+                payload[index] = static_cast<uint8_t>((index * 43 + index / 113 + inputs.size()) % 256);
+            }
+            auto raw = std::make_shared<ov::op::v0::Constant>(shared_type, shape, payload.data());
+            raw->get_rt_info()["gguf_ext_source"] = std::string("fixture.gguf");
+            raw->get_rt_info()["gguf_ext_source_path"] = std::string("fixture.gguf");
+            raw->get_rt_info()["gguf_ext_offset"] = uint64_t{32};
+            raw->get_rt_info()["gguf_ext_size"] = static_cast<uint64_t>(payload.size());
+            inputs.insert(inputs.end(), {raw, absent, absent});
+            raw_weights.push_back(raw);
+            payloads.push_back(std::move(payload));
+        }
+        MOECompressed::Config config;
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        config.activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
+        config.hidden_size = 512;
+        config.inter_size = 256;
+        config.num_expert = 2;
+        config.num_shared_expert = has_shared ? 1 : 0;
+        config.top_k = 1;
+        config.group_size = std::numeric_limits<size_t>::max();
+        config.has_zp = true;
+        config.out_type = ov::element::f16;
+        auto moe = std::make_shared<MOECompressed>(inputs, config);
+        auto graph = std::make_shared<ov::Model>(ov::OutputVector{moe, raw_weights[0]},
+                                               ov::ParameterVector{hidden, routing, indices});
+        ov::pass::Manager repack;
+        repack.register_pass<RepackGGUFMoEWeights>();
+        repack.run_passes(graph);
+        std::vector<std::shared_ptr<ov::op::v0::Constant>> packed_weights;
+        for (size_t weight_index = 0; weight_index < raw_weights.size(); ++weight_index) {
+            const auto& raw = raw_weights[weight_index];
+            auto packed = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(3 + weight_index * 3));
+            ASSERT_NE(packed, nullptr);
+            ASSERT_NE(packed, raw);
+            EXPECT_EQ(packed->get_element_type(), raw->get_element_type());
+            EXPECT_EQ(packed->get_shape(), raw->get_shape());
+            EXPECT_EQ(packed->get_byte_size(), raw->get_byte_size());
+            EXPECT_EQ(std::memcmp(raw->get_data_ptr(), payloads[weight_index].data(), raw->get_byte_size()), 0);
+            for (const auto* key : {"gguf_ext_source", "gguf_ext_offset", "gguf_ext_size", "gguf_ext_source_path"}) {
+                EXPECT_EQ(packed->get_rt_info().count(key), 0);
+                EXPECT_EQ(raw->get_rt_info().count(key), 1);
+            }
+            const auto& shape = raw->get_shape();
+            const size_t expert_count = shape.size() == 3 ? shape[0] : 1;
+            const ov::Shape expert_shape = shape.size() == 3 ? ov::Shape{shape[1], shape[2]} : shape;
+            const size_t expert_bytes = raw->get_byte_size() / expert_count;
+            for (size_t expert = 0; expert < expert_count; ++expert) {
+                auto expert_raw = std::make_shared<ov::op::v0::Constant>(raw->get_element_type(), expert_shape,
+                    static_cast<const uint8_t*>(raw->get_data_ptr()) + expert * expert_bytes);
+                auto fc = make_gguf_repack_fc(expert_raw);
+                auto activation = ov::as_type_ptr<ov::op::v0::Parameter>(fc->get_input_node_shared_ptr(0));
+                auto expert_graph = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{activation});
+                ov::pass::Manager dense_repack;
+                dense_repack.register_pass<RepackGGUFWeightsShuffle>();
+                dense_repack.run_passes(expert_graph);
+                auto expected = ov::as_type_ptr<ov::op::v0::Constant>(fc->get_input_node_shared_ptr(1));
+                ASSERT_NE(expected, nullptr);
+                EXPECT_EQ(std::memcmp(static_cast<const uint8_t*>(packed->get_data_ptr()) + expert * expert_bytes,
+                                      expected->get_data_ptr(), expert_bytes), 0);
+            }
+            packed_weights.push_back(packed);
+        }
+        EXPECT_EQ(graph->get_results()[1]->get_input_node_shared_ptr(0), raw_weights[0]);
+        repack.run_passes(graph);
+        for (size_t weight_index = 0; weight_index < packed_weights.size(); ++weight_index) {
+            EXPECT_EQ(moe->get_input_node_shared_ptr(3 + weight_index * 3), packed_weights[weight_index]);
+        }
+        auto cloned_graph = graph->clone();
+        auto cloned_moe = cloned_graph->get_results()[0]->get_input_node_shared_ptr(0);
+        std::vector<ov::Node*> cloned_weights;
+        for (size_t weight_index = 0; weight_index < packed_weights.size(); ++weight_index) {
+            cloned_weights.push_back(cloned_moe->get_input_node_shared_ptr(3 + weight_index * 3).get());
+        }
+        repack.run_passes(cloned_graph);
+        for (size_t weight_index = 0; weight_index < packed_weights.size(); ++weight_index) {
+            EXPECT_EQ(cloned_moe->get_input_node_shared_ptr(3 + weight_index * 3).get(), cloned_weights[weight_index]);
+        }
+    }
+}
+
+TEST(GGUFMoERepack, LeavesRawRoutesAndUnalignedRowsUntouched) {
+    using MOECompressed = ov::op::internal::MOECompressed;
+    const std::vector<std::pair<ov::element::Type, size_t>> cases = {
+        {ov::element::gguf_q8_0, 256},
+        {ov::element::gguf_q4_0, 256},
+        {ov::element::gguf_q3_k, 256},
+        {ov::element::f16, 256},
+        {ov::element::gguf_q4_k, 257},
+    };
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.first.get_type_name());
+        auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+        auto routing = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1});
+        auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, 1});
+        auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{2, 0, 1});
+        ov::OutputVector inputs{hidden, routing, indices};
+        std::vector<std::shared_ptr<ov::op::v0::Constant>> weights;
+        for (const ov::Shape& shape : {ov::Shape{2, test_case.second, 256},
+                                      ov::Shape{2, test_case.second, 256},
+                                      ov::Shape{2, 256, test_case.second}}) {
+            const auto type = weights.size() == 1 ? test_case.first : ov::element::gguf_q4_k;
+            auto raw = std::make_shared<ov::op::v0::Constant>(type, shape);
+            inputs.insert(inputs.end(), {raw, absent, absent});
+            weights.push_back(raw);
+        }
+        MOECompressed::Config config;
+        config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+        config.activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
+        config.hidden_size = 256;
+        config.inter_size = test_case.second;
+        config.num_expert = 2;
+        config.num_shared_expert = 0;
+        config.top_k = 1;
+        config.group_size = std::numeric_limits<size_t>::max();
+        config.has_zp = true;
+        config.out_type = ov::element::f16;
+        auto moe = std::make_shared<MOECompressed>(inputs, config);
+        auto graph = std::make_shared<ov::Model>(ov::OutputVector{moe}, ov::ParameterVector{hidden, routing, indices});
+        ov::pass::Manager repack;
+        repack.register_pass<RepackGGUFMoEWeights>();
+        repack.run_passes(graph);
+        for (size_t weight_index = 0; weight_index < weights.size(); ++weight_index) {
+            EXPECT_EQ(moe->get_input_node_shared_ptr(3 + weight_index * 3), weights[weight_index]);
+        }
+    }
+}
+
+TEST(GGUFMoERepack, RejectsIncompleteGroupsWithoutChangingAnyInput) {
+    using MOECompressed = ov::op::internal::MOECompressed;
+    for (size_t rejected_weight = 0; rejected_weight < 6; ++rejected_weight) {
+        for (const std::string& reason : {"type", "nonconstant", "rows", "columns", "packed", "shape"}) {
+            SCOPED_TRACE(rejected_weight);
+            SCOPED_TRACE(reason);
+            auto hidden = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 256});
+            auto routing = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{-1, 1});
+            auto indices = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::PartialShape{-1, 1});
+            auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f16, ov::Shape{2, 0, 1});
+            ov::ParameterVector parameters{hidden, routing, indices};
+            ov::OutputVector inputs{hidden, routing, indices};
+            for (size_t weight_index = 0; weight_index < 6; ++weight_index) {
+                const bool routed = weight_index < 3;
+                ov::Shape shape = routed ? ov::Shape{2, 256, 256} : ov::Shape{256, 256};
+                ov::element::Type type = routed ? ov::element::gguf_q4_k : ov::element::gguf_q8_0;
+                if (weight_index == rejected_weight) {
+                    if (reason == "type") {
+                        type = routed ? ov::element::gguf_q8_0 : ov::element::gguf_q4_k;
+                    } else if (reason == "rows") {
+                        --shape[shape.size() - 2];
+                    } else if (reason == "columns") {
+                        --shape.back();
+                    } else if (reason == "shape") {
+                        shape[shape.size() - 2] += 16;
+                    }
+                }
+                std::shared_ptr<ov::Node> weight;
+                if (weight_index == rejected_weight && reason == "nonconstant") {
+                    auto parameter = std::make_shared<ov::op::v0::Parameter>(type, shape);
+                    parameters.push_back(parameter);
+                    weight = parameter;
+                } else {
+                    auto raw = std::make_shared<ov::op::v0::Constant>(type, shape);
+                    raw->get_rt_info()["gguf_ext_source"] = std::string("fixture.gguf");
+                    if (weight_index == rejected_weight && reason == "packed") {
+                        raw->get_rt_info()["intel_gpu_gguf_moe_weights_sg"] = true;
+                    }
+                    weight = raw;
+                }
+                inputs.insert(inputs.end(), {weight, absent, absent});
+            }
+            MOECompressed::Config config;
+            config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+            config.activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
+            config.hidden_size = 256;
+            config.inter_size = 256;
+            config.num_expert = 2;
+            config.num_shared_expert = 1;
+            config.top_k = 1;
+            config.group_size = std::numeric_limits<size_t>::max();
+            config.has_zp = true;
+            config.out_type = ov::element::f16;
+            auto moe = std::make_shared<MOECompressed>(inputs, config);
+            auto graph = std::make_shared<ov::Model>(ov::OutputVector{moe}, parameters);
+            const auto original_inputs = moe->input_values();
+            std::vector<std::vector<uint8_t>> original_payloads;
+            for (size_t weight_index = 0; weight_index < 6; ++weight_index) {
+                auto raw = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(3 + weight_index * 3));
+                std::vector<uint8_t> payload;
+                if (raw) {
+                    const auto* data = static_cast<const uint8_t*>(raw->get_data_ptr());
+                    payload.assign(data, data + raw->get_byte_size());
+                }
+                original_payloads.push_back(std::move(payload));
+            }
+            ov::pass::Manager repack;
+            repack.register_pass<RepackGGUFMoEWeights>();
+            repack.run_passes(graph);
+            EXPECT_EQ(moe->input_values(), original_inputs);
+            for (size_t weight_index = 0; weight_index < 6; ++weight_index) {
+                auto raw = ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(3 + weight_index * 3));
+                if (raw) {
+                    EXPECT_EQ(std::memcmp(raw->get_data_ptr(), original_payloads[weight_index].data(), raw->get_byte_size()), 0);
+                    EXPECT_EQ(raw->get_rt_info().count("gguf_ext_source"), 1);
+                }
+            }
+        }
     }
 }
 
