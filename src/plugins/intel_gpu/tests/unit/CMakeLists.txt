@@ -88,6 +88,12 @@ ov_gpu_set_runtime_interface_for(${TARGET_NAME} RUNTIME ${OV_GPU_TESTS_RT})
 
 if(OV_GPU_TESTS_RT STREQUAL "OCL" AND ENABLE_ONEDNN_FOR_GPU)
     add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)
+    if(TARGET openvino::cnpy)
+        target_link_libraries(${TARGET_NAME} PRIVATE openvino::cnpy)
+        target_compile_definitions(${TARGET_NAME} PRIVATE
+            OV_GPU_GGUF_MOE_ORACLE_TESTS
+            GGUF_MOE_TEST_DATA_DIR="${CMAKE_HOME_DIRECTORY}/src/frontends/gguf/tests/test_data")
+    endif()
 endif()
 
 # Workaround to avoid warnings during LTO build
