@@ -13,9 +13,26 @@
 #include "moe_3gemm_base.hpp"
 #include "program_node.h"
 #include "registry/implementation_manager.hpp"
+#include "../utils/kernel_generator.hpp"
 
 using namespace cldnn;  // TODO: Remove once namespaces are aligned
 namespace ov::intel_gpu::ocl {
+
+class MoE3GemmSwigluGgufTranscode : public KernelGenerator {
+public:
+    MoE3GemmSwigluGgufTranscode(MOE3GemmInputIndex weight_idx, bool is_shared)
+        : KernelGenerator("moe_gguf_transcode"), m_weight_idx(weight_idx), m_is_shared(is_shared) {}
+
+protected:
+    [[nodiscard]] std::string get_entry_point(const RuntimeParams& params) const override;
+    [[nodiscard]] JitConstants get_jit_constants(const RuntimeParams& params) const override;
+    [[nodiscard]] Arguments get_arguments_desc(const RuntimeParams& params) const override;
+    [[nodiscard]] DispatchDataFunc get_dispatch_data_func() const override;
+
+private:
+    MOE3GemmInputIndex m_weight_idx;
+    bool m_is_shared;
+};
 
 struct moe_3gemm_swiglu_opt : public ImplementationManager {
     OV_GPU_PRIMITIVE_IMPL("ocl::moe::moe_3gemm_swiglu_opt")

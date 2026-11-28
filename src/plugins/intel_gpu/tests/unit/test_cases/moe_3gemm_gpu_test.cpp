@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <cstdlib>
 #include <intel_gpu/primitives/data.hpp>
 #include <intel_gpu/primitives/fully_connected.hpp>
 #include <intel_gpu/primitives/moe_3gemm_fused_compressed.hpp>
@@ -31,6 +32,7 @@
 #include "openvino/openvino.hpp"
 #include "plugin/transformations/repack_gguf_moe_weights.hpp"
 #include "impls/ocl_v2/moe/moe_3gemm_swiglu_opt.hpp"
+#include "kernel_base.h"
 #include "primitive_inst.h"
 #include <cstring>
 #ifdef OV_GPU_GGUF_MOE_ORACLE_TESTS
@@ -258,15 +260,50 @@ INSTANTIATE_TEST_SUITE_P(smoke,
                                             ::testing::Bool(),
                                             ::testing::Values(size_t{0}, size_t{1}, size_t{2})));
 
-static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
+namespace {
+class gguf_scoped_env_var {
+public:
+    gguf_scoped_env_var(const char* name, const char* value) : name(name) {
+        if (const char* previous = std::getenv(name)) {
+            had_previous = true;
+            previous_value = previous;
+        }
+        set(value);
+    }
+    ~gguf_scoped_env_var() { set(had_previous ? previous_value.c_str() : nullptr); }
+    gguf_scoped_env_var(const gguf_scoped_env_var&) = delete;
+    gguf_scoped_env_var& operator=(const gguf_scoped_env_var&) = delete;
+
+private:
+    void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value ? value : "");
+#else
+        if (value)
+            ::setenv(name, value, 1);
+        else
+            ::unsetenv(name);
+#endif
+    }
+    const char* name;
+    std::string previous_value;
+    bool had_previous = false;
+};
+}
+
+static void test_gguf_sg_cpu_oracle(bool shared, bool transcode = false, bool requantized_reference = false, bool mixed_down = false, bool full_size = false) {
 #ifndef OV_GPU_GGUF_MOE_ORACLE_TESTS
     GTEST_SKIP() << "GGUF MoE oracle requires OCL, oneDNN and the existing cnpy target";
 #else
     auto& engine = get_test_engine();
-    constexpr size_t experts = 2;
-    constexpr size_t hidden = 512;
-    constexpr size_t intermediate = 256;
-    constexpr size_t top_k = 2;
+    const size_t experts = full_size ? 256 : 2;
+    const size_t hidden = full_size ? 2048 : 512;
+    const size_t intermediate = full_size ? 512 : 256;
+    const std::vector<size_t> selected_experts = full_size ? std::vector<size_t>{0, 1, 31, 64, 127, 128, 191, 255} : std::vector<size_t>{0, 1};
+    const size_t top_k = selected_experts.size();
+    if (full_size) {
+        ASSERT_TRUE(shared && mixed_down && !transcode && !requantized_reference);
+    }
     cnpy::NpyArray shared_bytes;
     cnpy::NpyArray shared_decoded;
     if (shared) {
@@ -308,16 +345,37 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
             const size_t block_bytes = shared_projection ? 8 * 34 : type.block_byte_size();
             const auto& source_bytes = shared_projection ? shared_bytes : projection == 2 ? bytes : gate_bytes;
             const auto& source_decoded = shared_projection ? shared_decoded : projection == 2 ? decoded : gate_decoded;
+            std::vector<uint8_t> block_templates(source_bytes.data<uint8_t>(), source_bytes.data<uint8_t>() + source_bytes.num_vals);
+            std::vector<float> decoded_templates(source_decoded.data<float>(), source_decoded.data<float>() + source_decoded.num_vals);
+            if (full_size && projection == 5) {
+                for (size_t offset = 0; offset < block_templates.size(); offset += 34) {
+                    ov::float16 scale;
+                    std::memcpy(&scale, block_templates.data() + offset, sizeof(scale));
+                    scale = ov::float16(static_cast<float>(scale) * 2.f);
+                    std::memcpy(block_templates.data() + offset, &scale, sizeof(scale));
+                }
+                for (auto& value : decoded_templates)
+                    value *= 2.f;
+            }
             std::vector<uint8_t> payload(weight_experts * rows * (columns / 256) * block_bytes);
-            std::vector<float> values(weight_experts * rows * columns);
+            std::vector<float> values((shared_projection ? 1 : top_k) * rows * columns);
             for (size_t expert = 0; expert < weight_experts; ++expert) {
+                const auto active = std::find(selected_experts.begin(), selected_experts.end(), expert);
                 for (size_t row = 0; row < rows; ++row) {
                     for (size_t block = 0; block < columns / 256; ++block) {
-                        const size_t source_row = (expert + row + projection + block) % 4;
+                        const size_t expert_pattern = full_size ? expert >> (2 * ((row + block + projection) % 4)) : expert;
+                        const size_t source_row = (expert_pattern + row + projection + block) % 4;
                         std::memcpy(payload.data() + ((expert * rows + row) * (columns / 256) + block) * block_bytes,
-                                    source_bytes.data<uint8_t>() + source_row * block_bytes,
+                                    block_templates.data() + source_row * block_bytes,
                                     block_bytes);
-                        std::copy_n(source_decoded.data<float>() + source_row * 256, 256, values.begin() + (expert * rows + row) * columns + block * 256);
+                        if (active != selected_experts.end()) {
+                            const size_t ref_expert = static_cast<size_t>(active - selected_experts.begin());
+                            std::copy_n(decoded_templates.data() + source_row * 256, 256, values.begin() + (ref_expert * rows + row) * columns + block * 256);
+                        }
+                        if (transcode && expert == 0 && row == 0 && block == 0) {
+                            std::fill_n(payload.begin(), block_bytes, uint8_t{0});
+                            std::fill_n(values.begin(), 256, 0.f);
+                        }
                     }
                 }
             }
@@ -325,7 +383,28 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
             raw_weights.push_back(std::make_shared<ov::op::v0::Constant>(type, shape, payload.data()));
             reference_weights.push_back(std::move(values));
         }
+        const auto raw_reference_weights = requantized_reference ? reference_weights : std::vector<std::vector<float>>{};
+        if (requantized_reference) {
+            for (size_t projection = 0; projection < reference_weights.size(); ++projection) {
+                const int qmax = raw_weights[projection]->get_element_type() == ov::element::gguf_q4_k ? 7 : 127;
+                auto& values = reference_weights[projection];
+                for (size_t offset = 0; offset < values.size(); offset += 32) {
+                    float amax = 0.f;
+                    for (size_t column = 0; column < 32; ++column)
+                        amax = std::max(amax, std::abs(static_cast<float>(ov::float16(values[offset + column]))));
+                    const float scale = static_cast<float>(ov::float16(amax > 0.f ? amax / qmax : 1.f));
+                    for (size_t column = 0; column < 32; ++column) {
+                        const float value = static_cast<float>(ov::float16(values[offset + column]));
+                        const float quantized = std::round(amax > 0.f ? value * (qmax / amax) : 0.f);
+                        values[offset + column] = std::max(static_cast<float>(qmax == 7 ? -8 : -128),
+                                                           std::min(static_cast<float>(qmax), quantized)) * scale;
+                    }
+                }
+            }
+        }
         for (size_t scenario = 0; scenario < 6; ++scenario) {
+            if (full_size && scenario != 4)
+                continue;
             const bool dynamic = scenario >= 4;
             const bool cached = scenario == 2 || scenario == 3 || scenario == 5;
             const size_t compile_tokens = scenario % 2 == 0 ? 1 : 33;
@@ -356,7 +435,7 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
             ov::pass::Manager passes;
             passes.register_pass<ov::intel_gpu::RepackGGUFMoEWeights>();
             passes.run_passes(model);
-            const bool public_api = scenario == 0 || scenario == 4;
+            const bool public_api = !transcode && (scenario == 0 || scenario == 4);
             ov::Core core;
             ov::CompiledModel compiled;
             ov::InferRequest request;
@@ -414,6 +493,142 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
             net_config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
             auto network = get_network(engine, graph, net_config, get_test_stream_ptr(), cached);
             auto& net = *network;
+            if (transcode) {
+                auto& stream = get_test_stream();
+                auto& cache = net.get_program()->get_kernels_cache();
+                for (size_t projection = 0; projection < raw_weights.size(); ++projection) {
+                    const size_t weight_index = 3 + projection * 3;
+                    const bool shared_projection = projection >= 3;
+                    const auto& shape = raw_weights[projection]->get_shape();
+                    const size_t weight_experts = shared_projection ? 1 : experts;
+                    const size_t rows = shape[shape.size() - 2];
+                    const size_t columns = shape.back();
+                    const bool to_i4 = raw_weights[projection]->get_element_type() == ov::element::gguf_q4_k;
+                    const int qmax = to_i4 ? 7 : 127;
+                    const size_t weight_bytes = weight_experts * rows * columns / (to_i4 ? 2 : 1);
+                    const size_t scale_count = weight_experts * (columns / 32) * rows;
+                    std::vector<uint8_t> expected_weights(weight_bytes, 0);
+                    std::vector<uint8_t> boundary_weights(weight_bytes, 0);
+                    std::vector<ov::float16> expected_scales(scale_count);
+                    for (size_t expert = 0; expert < weight_experts; ++expert) {
+                        for (size_t row = 0; row < rows; ++row) {
+                            for (size_t group = 0; group < columns / 32; ++group) {
+                                const size_t offset = (expert * rows + row) * columns + group * 32;
+                                float amax = 0.f;
+                                for (size_t column = 0; column < 32; ++column)
+                                    amax = std::max(amax, std::abs(static_cast<float>(ov::float16(reference_weights[projection][offset + column]))));
+                                expected_scales[(expert * (columns / 32) + group) * rows + row] =
+                                    ov::float16(amax > 0.f ? amax / qmax : 1.f);
+                                for (size_t column = 0; column < 32; ++column) {
+                                    const float value = static_cast<float>(ov::float16(reference_weights[projection][offset + column]));
+                                    const float scaled = amax > 0.f ? value * (qmax / amax) : 0.f;
+                                    const int quantized = std::max(to_i4 ? -8 : -128,
+                                                                  std::min(qmax, static_cast<int>(std::round(scaled))));
+                                    const bool at_boundary = std::abs(std::abs(scaled) - (std::floor(std::abs(scaled)) + 0.5f)) <=
+                                                             2.f * std::numeric_limits<float>::epsilon() * std::abs(scaled);
+                                    const int toward_zero = static_cast<int>(scaled);
+                                    const int boundary_quantized = at_boundary
+                                                                       ? (quantized == toward_zero ? toward_zero + (scaled < 0.f ? -1 : 1) : toward_zero)
+                                                                       : quantized;
+                                    if (to_i4) {
+                                        expected_weights[(offset + column) / 2] |= static_cast<uint8_t>((quantized & 15) << ((column % 2) * 4));
+                                        boundary_weights[(offset + column) / 2] |= static_cast<uint8_t>((boundary_quantized & 15) << ((column % 2) * 4));
+                                    } else {
+                                        expected_weights[offset + column] = static_cast<uint8_t>(quantized);
+                                        boundary_weights[offset + column] = static_cast<uint8_t>(boundary_quantized);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::vector<uint8_t> first_weights;
+                    std::vector<ov::float16> first_scales;
+                    size_t boundary_choices = 0;
+                    for (bool sg_layout : {false, true}) {
+                        SCOPED_TRACE("projection=" + std::to_string(projection) + (sg_layout ? " SG" : " raw"));
+                        const auto weight = sg_layout ? ov::as_type_ptr<ov::op::v0::Constant>(moe->get_input_node_shared_ptr(weight_index))
+                                                      : raw_weights[projection];
+                        auto input = engine.allocate_memory({ov::PartialShape(shape), weight->get_element_type(), format::bfyx});
+                        {
+                            mem_lock<uint8_t, mem_lock_type::write> lock(input, stream);
+                            std::memcpy(lock.data(), weight->get_data_ptr(), weight->get_byte_size());
+                        }
+                        auto output = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(weight_bytes + 64)}, data_types::u8, format::bfyx});
+                        auto scales = engine.allocate_memory({ov::PartialShape{static_cast<int64_t>(scale_count + 32)}, data_types::f16, format::bfyx});
+                        auto params = *net.get_primitive("moe")->get_impl_params();
+                        params.desc = std::make_shared<moe_3gemm_fused_compressed>("transcode_" + std::to_string(projection),
+                                                                                 primitive_inputs,
+                                                                                 config,
+                                                                                 std::vector<uint64_t>{},
+                                                                                 std::filesystem::path{},
+                                                                                 0,
+                                                                                 sg_layout);
+                        ov::intel_gpu::ocl::MoE3GemmSwigluGgufTranscode generator(
+                            static_cast<ov::intel_gpu::ocl::MOE3GemmInputIndex>(weight_index), shared_projection);
+                        if (!shared_projection) {
+                            auto overflow_params = params;
+                            overflow_params.input_layouts[weight_index] =
+                                layout(ov::Shape{std::numeric_limits<uint32_t>::max(), rows, columns}, weight->get_element_type(), format::bfyx);
+                            EXPECT_THROW(static_cast<void>(generator.get_kernel_data(overflow_params)), ov::Exception);
+                        }
+                        auto kd = generator.get_kernel_data(params);
+                        cache.add_kernels_source(params, {kd.code}, false);
+                        cache.build_all();
+                        auto kernels = cache.get_kernels(params);
+                        const auto selected = std::find_if(kernels.begin(), kernels.end(), [&](const auto& kernel) {
+                            return kernel->get_id() == kd.code->entry_point;
+                        });
+                        ASSERT_NE(selected, kernels.end()) << kd.code->entry_point;
+                        kernel_arguments_desc desc;
+                        desc.arguments = {{argument_desc::Types::INPUT, 0}, {argument_desc::Types::OUTPUT, 0}, {argument_desc::Types::OUTPUT, 1}};
+                        desc.workGroups.global = {rows, columns / weight->get_element_type().block_elem_count(), weight_experts};
+                        desc.workGroups.local = {16, 1, 1};
+                        kernel_arguments_data args;
+                        args.inputs = {input};
+                        args.outputs = {output, scales};
+                        for (size_t repetition = 0; repetition < 2; ++repetition) {
+                            output->fill(stream, 0xa5);
+                            scales->fill(stream, 0xa5);
+                            stream.set_arguments(**selected, desc, args);
+                            stream.enqueue_kernel(**selected, desc, args, {}, true)->wait();
+                            mem_lock<uint8_t, mem_lock_type::read> actual_weights(output, stream);
+                            mem_lock<ov::float16, mem_lock_type::read> actual_scales(scales, stream);
+                            for (size_t index = 0; index < weight_bytes; ++index) {
+                                if (to_i4) {
+                                    for (uint8_t mask : {uint8_t{15}, uint8_t{240}})
+                                        ASSERT_TRUE((actual_weights[index] & mask) == (expected_weights[index] & mask) ||
+                                                    (actual_weights[index] & mask) == (boundary_weights[index] & mask))
+                                            << "weight byte " << index;
+                                } else {
+                                    ASSERT_TRUE(actual_weights[index] == expected_weights[index] || actual_weights[index] == boundary_weights[index])
+                                        << "weight byte " << index << ": actual=" << static_cast<int>(actual_weights[index])
+                                        << " expected=" << static_cast<int>(expected_weights[index]);
+                                }
+                                boundary_choices += actual_weights[index] != expected_weights[index];
+                            }
+                            for (size_t index = 0; index < scale_count; ++index)
+                                ASSERT_EQ(actual_scales[index], expected_scales[index]) << "scale " << index;
+                            if (first_weights.empty()) {
+                                first_weights.assign(actual_weights.data(), actual_weights.data() + weight_bytes);
+                                first_scales.assign(actual_scales.data(), actual_scales.data() + scale_count);
+                            } else {
+                                for (size_t index = 0; index < weight_bytes; ++index)
+                                    ASSERT_EQ(actual_weights[index], first_weights[index]) << "raw/SG/repeat weight byte " << index;
+                                for (size_t index = 0; index < scale_count; ++index)
+                                    ASSERT_EQ(actual_scales[index], first_scales[index]) << "raw/SG/repeat scale " << index;
+                            }
+                            for (size_t index = weight_bytes; index < weight_bytes + 64; ++index)
+                                ASSERT_EQ(actual_weights[index], 0xa5) << "weight overrun " << index;
+                            const auto* scale_bytes = reinterpret_cast<const uint8_t*>(actual_scales.data());
+                            for (size_t index = scale_count * sizeof(ov::float16); index < (scale_count + 32) * sizeof(ov::float16); ++index)
+                                ASSERT_EQ(scale_bytes[index], 0xa5) << "scale overrun " << index;
+                        }
+                    }
+                    testing::Test::RecordProperty(format.first + "_projection_" + std::to_string(projection) + "_round_boundary_choices",
+                                                  std::to_string(boundary_choices));
+                }
+                break;
+            }
             const std::vector<size_t> token_counts = dynamic ? std::vector<size_t>{1, 33, 1, 1, 33, 32} : std::vector<size_t>{compile_tokens, compile_tokens};
             for (size_t iteration = 0; iteration < token_counts.size(); ++iteration) {
                 const size_t tokens = token_counts[iteration];
@@ -429,10 +644,10 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
                     for (size_t column = 0; column < hidden; ++column)
                         activation_values[token * hidden + column] =
                             ov::float16(static_cast<float>(static_cast<int>((column * 7 + token + iteration % 2) % 17) - 8) / 1024.f);
-                    routing_values[token * top_k] = ov::float16(0.25f);
-                    routing_values[token * top_k + 1] = ov::float16(0.75f);
-                    index_values[token * top_k] = static_cast<int32_t>(token % experts);
-                    index_values[token * top_k + 1] = static_cast<int32_t>((token + 1) % experts);
+                    for (size_t slot = 0; slot < top_k; ++slot) {
+                        routing_values[token * top_k + slot] = ov::float16(full_size ? static_cast<float>(slot + 1) / 36.f : (slot == 0 ? 0.25f : 0.75f));
+                        index_values[token * top_k + slot] = static_cast<int32_t>(selected_experts[(token + slot + (full_size ? iteration : 0)) % top_k]);
+                    }
                 }
                 set_values(activation, activation_values);
                 set_values(routing, routing_values);
@@ -460,15 +675,25 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
                 mem_lock<ov::float16, mem_lock_type::read> actual(result, get_test_stream());
                 const auto primitive = net.get_primitive("moe");
                 const auto executed = primitive->get_impl()->get_kernels_dump_info(*primitive->get_impl_params()).get_entries();
-                EXPECT_NE(executed.find("gate_up_sg"), std::string::npos);
-                EXPECT_NE(executed.find("down_merge_sg"), std::string::npos);
-                if (shared) {
-                    EXPECT_NE(executed.find("shared_gate_scalar_q8_0"), std::string::npos);
-                    EXPECT_NE(executed.find("shared_gate_up_q8_0"), std::string::npos);
-                    EXPECT_NE(executed.find("shared_down_merge_q8_0"), std::string::npos);
+                const auto* transcode_env = std::getenv("OV_GPU_GGUF_MOE_PREFILL_TRANSCODE");
+                const bool transcode_prefill = tokens > 32 && engine.get_device_info().arch >= gpu_arch::xe2 &&
+                                               transcode_env && std::atol(transcode_env) != 0;
+                if (transcode_prefill) {
+                    EXPECT_NE(executed.find("moe_gguf_transcode"), std::string::npos);
+                    EXPECT_EQ(executed.find("gate_up_sg"), std::string::npos);
+                    EXPECT_EQ(executed.find("down_merge_sg"), std::string::npos);
+                } else {
+                    EXPECT_NE(executed.find("gate_up_sg"), std::string::npos);
+                    EXPECT_NE(executed.find("down_merge_sg"), std::string::npos);
+                    if (shared) {
+                        EXPECT_NE(executed.find("shared_gate_scalar_q8_0"), std::string::npos);
+                        EXPECT_NE(executed.find("shared_gate_up_q8_0"), std::string::npos);
+                        EXPECT_NE(executed.find("shared_down_merge_q8_0"), std::string::npos);
+                    }
                 }
                 EXPECT_EQ(executed.find("moe_3gemm_swiglu_mlp"), std::string::npos);
                 ::testing::Test::RecordProperty("executed_" + case_id, executed);
+                const auto& evaluation_weights = requantized_reference && !transcode_prefill ? raw_reference_weights : reference_weights;
                 double error_energy = 0;
                 double reference_energy = 0;
                 double max_abs_error = 0;
@@ -477,22 +702,24 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
                 for (size_t token = 0; token < tokens; ++token) {
                     std::vector<float> expected(hidden, 0.f);
                     for (size_t slot = 0; slot < top_k; ++slot) {
-                        const size_t expert = static_cast<size_t>(index_values[token * top_k + slot]);
+                        const auto expert_id = static_cast<size_t>(index_values[token * top_k + slot]);
+                        const size_t expert = static_cast<size_t>(std::find(selected_experts.begin(), selected_experts.end(), expert_id) - selected_experts.begin());
+                        ASSERT_LT(expert, top_k);
                         std::vector<float> intermediate_values(intermediate);
                         for (size_t row = 0; row < intermediate; ++row) {
                             float gate = 0;
                             float up = 0;
                             for (size_t column = 0; column < hidden; ++column) {
                                 const float input = static_cast<float>(activation_values[token * hidden + column]);
-                                gate += input * reference_weights[0][(expert * intermediate + row) * hidden + column];
-                                up += input * reference_weights[1][(expert * intermediate + row) * hidden + column];
+                                gate += input * evaluation_weights[0][(expert * intermediate + row) * hidden + column];
+                                up += input * evaluation_weights[1][(expert * intermediate + row) * hidden + column];
                             }
                             intermediate_values[row] = up * gate / (1.f + std::exp(-gate));
                         }
                         for (size_t row = 0; row < hidden; ++row) {
                             float down = 0;
                             for (size_t column = 0; column < intermediate; ++column)
-                                down += intermediate_values[column] * reference_weights[2][(expert * hidden + row) * intermediate + column];
+                                down += intermediate_values[column] * evaluation_weights[2][(expert * hidden + row) * intermediate + column];
                             expected[row] += down * static_cast<float>(routing_values[token * top_k + slot]);
                         }
                     }
@@ -507,15 +734,15 @@ static void test_gguf_sg_cpu_oracle(bool shared, bool mixed_down = false) {
                             float up = 0;
                             for (size_t column = 0; column < hidden; ++column) {
                                 const float input = static_cast<float>(activation_values[token * hidden + column]);
-                                gate += input * reference_weights[3][row * hidden + column];
-                                up += input * reference_weights[4][row * hidden + column];
+                                gate += input * evaluation_weights[3][row * hidden + column];
+                                up += input * evaluation_weights[4][row * hidden + column];
                             }
                             shared_values[row] = up * gate / (1.f + std::exp(-gate));
                         }
                         for (size_t row = 0; row < hidden; ++row) {
                             float down = 0;
                             for (size_t column = 0; column < intermediate; ++column)
-                                down += shared_values[column] * reference_weights[5][row * intermediate + column];
+                                down += shared_values[column] * evaluation_weights[5][row * intermediate + column];
                             const float contribution = down * scalar;
                             expected[row] += contribution;
                             shared_energy += contribution * contribution;
@@ -558,16 +785,42 @@ TEST(moe_3gemm_gpu, gguf_sg_cpu_oracle) {
     test_gguf_sg_cpu_oracle(false);
 }
 
+TEST(moe_3gemm_gpu, gguf_transcode_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(false, true);
+}
+
+TEST(moe_3gemm_gpu, gguf_transcode_shared_cpu_oracle) {
+    test_gguf_sg_cpu_oracle(true, true);
+}
+
+TEST(moe_3gemm_gpu, gguf_transcode_prefill_requantized_cpu_oracle) {
+    gguf_scoped_env_var sg("OV_GPU_GGUF_MOE_SG", "1");
+    gguf_scoped_env_var transcode("OV_GPU_GGUF_MOE_PREFILL_TRANSCODE", "1");
+    test_gguf_sg_cpu_oracle(false, false, true, true);
+}
+
+TEST(moe_3gemm_gpu, gguf_transcode_shared_prefill_requantized_cpu_oracle) {
+    gguf_scoped_env_var sg("OV_GPU_GGUF_MOE_SG", "1");
+    gguf_scoped_env_var transcode("OV_GPU_GGUF_MOE_PREFILL_TRANSCODE", "1");
+    test_gguf_sg_cpu_oracle(true, false, true, true);
+}
+
 TEST(moe_3gemm_gpu, gguf_sg_shared_cpu_oracle) {
     test_gguf_sg_cpu_oracle(true);
 }
 
 TEST(moe_3gemm_gpu, gguf_sg_mixed_down_cpu_oracle) {
-    test_gguf_sg_cpu_oracle(false, true);
+    test_gguf_sg_cpu_oracle(false, false, false, true);
 }
 
 TEST(moe_3gemm_gpu, gguf_sg_shared_mixed_down_cpu_oracle) {
-    test_gguf_sg_cpu_oracle(true, true);
+    test_gguf_sg_cpu_oracle(true, false, false, true);
+}
+
+TEST(moe_3gemm_gpu, DISABLED_gguf_sg_35b_top8_layer) {
+    gguf_scoped_env_var sg("OV_GPU_GGUF_MOE_SG", "1");
+    gguf_scoped_env_var transcode("OV_GPU_GGUF_MOE_PREFILL_TRANSCODE", "0");
+    test_gguf_sg_cpu_oracle(true, false, false, true, true);
 }
 
 TEST(moe_3gemm_gpu, gguf_sg_rejects_invalid_groups) {
