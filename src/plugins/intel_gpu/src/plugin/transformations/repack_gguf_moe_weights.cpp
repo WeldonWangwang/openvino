@@ -14,6 +14,10 @@
 #include "openvino/core/rt_info.hpp"
 #include "openvino/core/type/element_type.hpp"
 #include "openvino/op/constant.hpp"
+#include "openvino/opsets/opset13.hpp"
+#include "openvino/core/graph_util.hpp"
+#include "ov_ops/gather_matmul.hpp"
+#include "ov_ops/fully_connected_compressed.hpp"
 #include "openvino/pass/pattern/op/wrap_type.hpp"
 #include "openvino/runtime/aligned_buffer.hpp"
 #include "openvino/util/pp.hpp"
@@ -462,6 +466,166 @@ void pack_shared_q8_0_sg(const uint8_t* src, uint8_t* dst, size_t N, size_t K) {
 }
 
 }  // namespace
+
+namespace {
+using namespace ov::opset13;
+using NodePtr = std::shared_ptr<ov::Node>;
+
+template <typename Op>
+std::shared_ptr<Op> input_op(const NodePtr& node, size_t index = 0) {
+    if (!node || index >= node->get_input_size())
+        return nullptr;
+    auto input = node->get_input_node_shared_ptr(index);
+    return input->get_type_info() == Op::get_type_info_static() ? ov::as_type_ptr<Op>(input) : nullptr;
+}
+
+bool literals(const NodePtr& node, size_t index, std::vector<int64_t> expected) {
+    auto value = input_op<Constant>(node, index);
+    return value && (value->get_element_type() == ov::element::i64 || value->get_element_type() == ov::element::i32) &&
+           value->get_shape() == ov::Shape{expected.size()} && value->cast_vector<int64_t>() == expected;
+}
+
+bool empty_constant(const NodePtr& node, size_t index) {
+    auto value = input_op<Constant>(node, index);
+    return value && value->get_shape() == ov::Shape{0};
+}
+
+bool layout_is(const NodePtr& node, const ov::PartialShape& expected) {
+    if (!node)
+        return false;
+    const auto& shape = node->get_output_partial_shape(0);
+    if (shape.rank() != expected.rank())
+        return false;
+    for (size_t axis = 0; axis < expected.size(); ++axis) {
+        if (expected[axis].is_static() && shape[axis] != expected[axis])
+            return false;
+    }
+    return true;
+}
+
+using GatherMM = ov::op::internal::GatherMatmul;
+using CompressedFC = ov::op::internal::FullyConnectedCompressed;
+
+std::shared_ptr<GatherMM> routed_projection(const NodePtr& consumer, size_t index) {
+    auto view = input_op<Reshape>(consumer, index);
+    auto transpose = input_op<Transpose>(view);
+    return literals(transpose, 1, {1, 0, 2}) ? input_op<GatherMM>(transpose) : nullptr;
+}
+
+bool fuse_gguf_shared(const NodePtr& root) {
+    if (!moe_sg_enabled())
+        return false;
+    auto out_view = input_op<Reshape>(root);
+    auto sum = input_op<ReduceSum>(out_view);
+    auto perm = input_op<Transpose>(sum);
+    auto weighted = input_op<Multiply>(perm);
+    auto down = routed_projection(weighted, 0);
+    auto down_perm = input_op<Transpose>(down);
+    auto down_view = input_op<Reshape>(down_perm);
+    auto activation = input_op<Multiply>(down_view);
+    auto silu = input_op<Swish>(activation);
+    auto gate = routed_projection(silu, 0);
+    auto up = routed_projection(activation, 1);
+    auto shared = input_op<Multiply>(root, 1);
+    auto shared_down = input_op<CompressedFC>(shared);
+    auto shared_view = input_op<Reshape>(shared_down);
+    auto shared_act = input_op<Multiply>(shared_view);
+    auto shared_silu = input_op<Swish>(shared_act);
+    auto shared_gate = input_op<CompressedFC>(shared_silu);
+    auto shared_up = input_op<CompressedFC>(shared_act, 1);
+    auto sigmoid = input_op<Sigmoid>(shared, 1);
+    auto scalar_mm = input_op<MatMul>(sigmoid);
+    auto scalar_view = input_op<Reshape>(scalar_mm, 1);
+    auto scalar = input_op<Constant>(scalar_view);
+    if (!gate || !up || !down || !shared_gate || !shared_up || !shared_down || !scalar || !sum->get_keep_dims() ||
+        !literals(sum, 1, {-1}) || !literals(perm, 1, {0, 1, 3, 2}) || !literals(down_perm, 1, {1, 0, 2}) ||
+        silu->get_input_size() != 1 || shared_silu->get_input_size() != 1 || scalar_mm->get_transpose_a() || !scalar_mm->get_transpose_b())
+        return false;
+
+    std::vector<std::shared_ptr<Constant>> weights;
+    for (const auto& proj : std::vector<NodePtr>{gate, up, down, shared_gate, shared_up, shared_down}) {
+        auto weight = input_op<Constant>(proj, 1);
+        if (!weight || weight->get_rt_info().count(kPackedMoEWeights))
+            return false;
+        weights.push_back(weight);
+    }
+    const auto& shape = weights[0]->get_shape();
+    if (shape.size() != 3 || !shape[0] || !shape[1] || !shape[2] || shape[1] % 256 || shape[2] % 256 ||
+        !moe_sg_decode_code(weights[0]->get_element_type()) || weights[1]->get_element_type() != weights[0]->get_element_type() ||
+        !moe_sg_decode_code(weights[2]->get_element_type()) || weights[1]->get_shape() != shape ||
+        weights[2]->get_shape() != ov::Shape{shape[0], shape[2], shape[1]})
+        return false;
+    for (size_t idx = 3; idx < 6; ++idx) {
+        const auto& routed = weights[idx - 3]->get_shape();
+        if (weights[idx]->get_element_type() != ov::element::gguf_q8_0 || weights[idx]->get_shape() != ov::Shape{routed[1], routed[2]})
+            return false;
+    }
+    const int64_t hidden = shape[2], intermediate = shape[1];
+    auto gate_in = input_op<Reshape>(gate);
+    auto up_in = input_op<Reshape>(up);
+    auto shared_in = input_op<Reshape>(shared_gate);
+    if (!gate_in || !up_in || !shared_in || shared_gate->input_value(0) != shared_up->input_value(0) ||
+        gate_in->input_value(0) != up_in->input_value(0) || gate_in->input_value(0) != shared_in->input_value(0) ||
+        gate_in->input_value(0) != scalar_mm->input_value(0) || !layout_is(scalar_mm->get_input_node_shared_ptr(0), {1,1,-1,hidden}) ||
+        !layout_is(shared_in, {1,-1,hidden}) || !layout_is(shared_view, {1,1,-1,intermediate}) ||
+        !literals(gate_in, 1, {1,-1,hidden}) || !literals(up_in, 1, {1,-1,hidden}) || !literals(out_view, 1, {1,1,-1,hidden}) ||
+        !literals(scalar_view, 1, {1,1,1,hidden}) || scalar->get_shape() != ov::Shape{shape[2]} || scalar->get_element_type() != ov::element::f32)
+        return false;
+    for (auto proj : {shared_gate, shared_up, shared_down}) {
+        if (proj->get_input_size() != 5 || !empty_constant(proj, 2) || !empty_constant(proj, 3) || !empty_constant(proj, 4))
+            return false;
+    }
+    auto indices = input_op<Reshape>(gate, 2);
+    if (!indices || indices->get_output_element_type(0) != ov::element::i32 || indices->get_output_partial_shape(0).rank() != 2 ||
+        indices->get_output_partial_shape(0)[1].is_dynamic())
+        return false;
+    const int64_t slots = indices->get_output_partial_shape(0)[1].get_length();
+    if (slots <= 0 || size_t(slots) > shape[0] || !literals(down_view, 1, {-1,slots,intermediate}) ||
+        !literals(input_op<Reshape>(weighted), 1, {1,-1,slots,hidden}) || !literals(input_op<Reshape>(silu), 1, {1,-1,slots,intermediate}) ||
+        !literals(input_op<Reshape>(activation, 1), 1, {1,-1,slots,intermediate}) || !layout_is(weighted->get_input_node_shared_ptr(1), {1,-1,slots,1}))
+        return false;
+    for (auto proj : {gate, up, down}) {
+        auto ids = input_op<Reshape>(proj, 2);
+        if (!ids || ids->input_value(0) != indices->input_value(0) || !layout_is(ids, {-1,slots}) || !empty_constant(proj, 3))
+            return false;
+    }
+    auto reshape = [](const ov::Output<ov::Node>& input, std::vector<int64_t> dims) {
+        return std::make_shared<Reshape>(input, Constant::create(ov::element::i64, ov::Shape{dims.size()}, dims), false);
+    };
+    auto half = [](const ov::Output<ov::Node>& input) { return std::make_shared<Convert>(input, ov::element::f16); };
+    ov::OutputVector inputs{half(gate_in), half(reshape(weighted->input_value(1), {1,-1,slots})), reshape(indices, {1,-1,slots})};
+    auto absent = Constant::create(ov::element::f16, ov::Shape{shape[0],0,1}, {});
+    for (auto weight : weights)
+        inputs.insert(inputs.end(), {weight, absent, absent});
+    inputs.push_back(reshape(half(scalar), {1,hidden}));
+    using MoE = ov::op::internal::MOECompressed;
+    MoE::Config config{};
+    config.expert_type = ov::op::internal::MOE::Expert_type::GEMM3_SWIGLU;
+    config.activation_type = ov::op::internal::MOE::Activation_type::SWIGLU;
+    config.hidden_size = hidden;
+    config.inter_size = intermediate;
+    config.num_expert = shape[0];
+    config.top_k = slots;
+    config.num_shared_expert = 1;
+    config.group_size = std::numeric_limits<size_t>::max();
+    config.has_zp = true;
+    config.out_type = ov::element::f16;
+    auto fused = std::make_shared<MoE>(inputs, config);
+    if (!RepackGGUFMoEWeights().apply(fused))
+        return false;
+    auto result = std::make_shared<Convert>(reshape(fused, {1,1,-1,hidden}), root->get_output_element_type(0));
+    result->set_friendly_name(root->get_friendly_name());
+    ov::copy_runtime_info(root, {fused, result});
+    ov::replace_node(root, result);
+    return true;
+}
+}  // namespace
+
+FuseGGUFMoEShared::FuseGGUFMoEShared() {
+    auto root = ov::pass::pattern::wrap_type<ov::opset13::Add>();
+    register_matcher(std::make_shared<ov::pass::pattern::Matcher>(root, "FuseGGUFMoEShared"),
+                     [](ov::pass::pattern::Matcher& matcher) { return fuse_gguf_shared(matcher.get_match_root()); });
+}
 
 RepackGGUFMoEWeights::RepackGGUFMoEWeights() {
     using namespace ov::pass::pattern;

@@ -8,6 +8,12 @@
 
 namespace ov::intel_gpu {
 
+class FuseGGUFMoEShared : public ov::pass::MatcherPass {
+public:
+    OPENVINO_MATCHER_PASS_RTTI("FuseGGUFMoEShared");
+    FuseGGUFMoEShared();
+};
+
 /// @brief Compile-time repack of native GGUF MoE expert weights (Q4_K / Q5_K / Q6_K only) into the
 /// transposed "SG" (sub-group block-read) layout consumed by the high-performance MoE decode GEMV
 /// kernels in moe_gguf_sg_gemv.cl (see that file's header comment for the full byte layout and

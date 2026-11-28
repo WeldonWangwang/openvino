@@ -151,6 +151,7 @@
 #include "plugin/transformations/disable_fp16_comp_sin_gen.hpp"
 #include "plugin/transformations/increase_rms_input_precision.hpp"
 #include "plugin/transformations/repack_gguf_weights.hpp"
+#include "plugin/transformations/repack_gguf_moe_weights.hpp"
 #include "plugin/transformations/force_fp32_selective.hpp"
 #include "plugin/transformations/l2_norm_to_rms.hpp"
 #include "transformations/common_optimizations/activations_scaling.hpp"
@@ -1145,6 +1146,11 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             // which converts them to f16. With dynamic inference precision, the model activation types are kept as is.
             std::vector<ov::element::Type> supported_activation_types{ov::element::f16};
             if (infer_precision == ov::element::f16) {
+                if (!config.get_moe_disable_fusion() && config.get_offload_ratio() == 0) {
+                    ov::pass::Manager gguf_moe_manager;
+                    gguf_moe_manager.register_pass<ov::intel_gpu::FuseGGUFMoEShared>();
+                    gguf_moe_manager.run_passes(func);
+                }
                 supported_activation_types.insert(supported_activation_types.end(), {ov::element::f32, ov::element::bf16});
                 ov::util::lower_gguf_q8_0_experts(*func);
             }
