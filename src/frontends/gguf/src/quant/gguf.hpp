@@ -170,6 +170,11 @@ struct GGUFLoadOptions {
     bool preserve_iq3_s = false;
 };
 
+inline bool is_raw_expert_type(const ov::element::Type& type) {
+    return type == ov::element::gguf_q8_0 || type == ov::element::gguf_q4_k || type == ov::element::gguf_q5_k ||
+           type == ov::element::gguf_q6_k;
+}
+
 ov::element::Type gguf_raw_element_type(GgufTensorType type);
 
 struct WeightTensors;

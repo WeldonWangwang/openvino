@@ -2439,12 +2439,7 @@ TEST_F(GGUFProjection, QuantizedOutputProjectionFromFile) {
     }
 }
 
-TEST_F(GGUFShards, NativeQ8ExpertsFromFile) {
-    constexpr uint32_t width = 64;
-    constexpr uint32_t channels = 2;
-    constexpr uint32_t experts = 2;
-    const std::string weight_name = "blk.0.ffn_gate_exps.weight";
-    GgufWriter writer;
+static void add_moe_test_backbone(GgufWriter& writer, uint32_t width, uint32_t channels, uint32_t experts) {
     writer.kv_str("general.architecture", "qwen3moe");
     writer.kv_u32("qwen3moe.block_count", 1);
     writer.kv_u32("qwen3moe.embedding_length", width);
@@ -2463,12 +2458,73 @@ TEST_F(GGUFShards, NativeQ8ExpertsFromFile) {
         {"blk.0.attn_output.weight", {width, width}}, {"blk.0.attn_q_norm.weight", {width / 2}},
         {"blk.0.attn_k_norm.weight", {width / 2}}, {"blk.0.ffn_norm.weight", {width}},
         {"blk.0.ffn_gate_inp.weight", {width, experts}},
-        {"blk.0.ffn_up_exps.weight", {width, channels, experts}},
-        {"blk.0.ffn_down_exps.weight", {channels, width, experts}},
     };
     for (const auto& [name, shape] : tensors) {
         writer.filled_tensor(name, shape, name.find("norm") != std::string::npos);
     }
+}
+
+TEST_F(GGUFShards, NativeKQuantExpertsFromFile) {
+    constexpr uint32_t width = 512, channels = 256, experts = 2;
+    ov::frontend::FrontEndManager manager;
+    const auto frontend = manager.load_by_framework("gguf");
+    ASSERT_TRUE(frontend);
+    for (const auto down_type : {GGUF_TYPE_Q5_K, GGUF_TYPE_Q6_K}) {
+        SCOPED_TRACE(down_type);
+        GgufWriter writer;
+        add_moe_test_backbone(writer, width, channels, experts);
+        std::map<std::string, std::vector<uint8_t>> payloads;
+        for (const std::string role : {"gate", "up", "down"}) {
+            const bool down = role == "down";
+            const auto inner = down ? channels : width;
+            const auto rows = down ? width : channels;
+            const auto name = "blk.0.ffn_" + role + "_exps.weight";
+            const size_t block_bytes = !down ? 144 : down_type == GGUF_TYPE_Q5_K ? 176 : 210;
+            auto& payload = payloads[name];
+            payload.resize(experts * rows * (inner / 256) * block_bytes);
+            for (size_t idx = 0; idx < payload.size(); ++idx)
+                payload[idx] = static_cast<uint8_t>((idx + idx / block_bytes + payloads.size()) % 251);
+            writer.raw_tensor(name, {inner, rows, experts}, down ? down_type : GGUF_TYPE_Q4_K, payload);
+            writer.raw_tensor("blk.0.ffn_" + role + "_shexp.weight", {inner, rows}, GGUF_TYPE_Q8_0,
+                              std::vector<uint8_t>(rows * (inner / 32) * 34, 1));
+        }
+        writer.filled_tensor("blk.0.ffn_gate_inp_shexp.weight", {width}, false);
+        const auto path = m_base + std::to_string(down_type) + ".gguf";
+        m_paths.push_back(path);
+        ASSERT_TRUE(writer.write(path));
+        const auto model = frontend->convert(frontend->load(path));
+        size_t found = 0;
+        for (const auto& node : model->get_ordered_ops()) {
+            if (!ov::is_type<ov::op::internal::GatherMatmul>(node))
+                continue;
+            const auto raw = ov::as_type_ptr<ov::op::v0::Constant>(node->get_input_node_shared_ptr(1));
+            ASSERT_TRUE(raw);
+            const auto entry = std::find_if(payloads.begin(), payloads.end(), [&](const auto& candidate) {
+                return raw->get_friendly_name().find(candidate.first) == 0;
+            });
+            ASSERT_NE(entry, payloads.end()) << raw->get_friendly_name();
+            const bool down = entry->first == "blk.0.ffn_down_exps.weight";
+            EXPECT_EQ(raw->get_shape(),
+                      (down ? ov::Shape{experts, width, channels} : ov::Shape{experts, channels, width}));
+            const auto down_element_type = down_type == GGUF_TYPE_Q5_K ? ov::element::gguf_q5_k : ov::element::gguf_q6_k;
+            EXPECT_EQ(raw->get_element_type(), down ? down_element_type : ov::element::gguf_q4_k);
+            ASSERT_EQ(raw->get_byte_size(), entry->second.size());
+            EXPECT_EQ(std::memcmp(raw->get_data_ptr(), entry->second.data(), entry->second.size()), 0);
+            payloads.erase(entry);
+            ++found;
+        }
+        EXPECT_EQ(found, 3u);
+        EXPECT_TRUE(payloads.empty());
+    }
+}
+
+TEST_F(GGUFShards, NativeQ8ExpertsFromFile) {
+    constexpr uint32_t width = 64, channels = 2, experts = 2;
+    const std::string weight_name = "blk.0.ffn_gate_exps.weight";
+    GgufWriter writer;
+    add_moe_test_backbone(writer, width, channels, experts);
+    writer.filled_tensor("blk.0.ffn_up_exps.weight", {width, channels, experts}, false);
+    writer.filled_tensor("blk.0.ffn_down_exps.weight", {channels, width, experts}, false);
     std::vector<uint8_t> payload(experts * channels * (width / 32) * 34, 0);
     for (size_t block = 0; block < payload.size() / 34; ++block) {
         payload[block * 34 + 1] = block % 2 == 0 ? 0x3c : 0x38;

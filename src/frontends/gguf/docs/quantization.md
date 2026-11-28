@@ -125,6 +125,11 @@ when they can be represented natively. Plugins choose native execution or expand
 the weights during compilation. In GenAI, use `GGUF_READER="FRONTEND"` to select
 the file-based frontend. Ordinary F16 and BF16 weights retain their existing representation.
 
+For `MUL_MAT_ID` with constant routed expert weights, the file frontend can preserve
+rank-3 Q4_K, Q5_K, Q6_K and Q8_0 blocks as `[experts, rows, columns]` on weight input 1
+of `GatherMatmul`. The innermost dimension must contain whole blocks. Preservation
+describes the converted graph; it does not imply a native expert kernel on a given device.
+
 The internal `GGUFLoadOptions` fields select raw formats independently and default
 to false; the existing `GGUFLoadOptions{true}` still selects only Q4_K. A preserved tensor
 uses the corresponding `gguf_*` element type and logical shape, with scales/minima inside

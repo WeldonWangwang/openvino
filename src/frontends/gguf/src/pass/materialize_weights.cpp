@@ -241,7 +241,8 @@ std::shared_ptr<ov::Node> materialize_plan(const WeightPlan& plan) {
                 const auto input_row_bytes = inputs[i]->get_byte_size() / (end - begin);
                 const auto output_row_bytes = destinations[i]->get_byte_size() / (end - begin);
                 const auto block_bytes = input_row_bytes / (source.shape.back() / group);
-                const auto* in = static_cast<const uint8_t*>(inputs[i]->data());
+                const ov::Tensor& input = *inputs[i];
+                const auto* in = static_cast<const uint8_t*>(input.data());
                 auto* out = static_cast<uint8_t*>(destinations[i]->data());
                 for (size_t r = 0; r < end - begin; ++r)
                     for (size_t col = 0; col < plan.columns.size(); col += group)
@@ -396,7 +397,7 @@ void lower_native_weights(const std::shared_ptr<ov::Model>& model) {
             OPENVINO_ASSERT((ov::is_type<ov::op::internal::FullyConnectedCompressed>(node) && input.get_index() == 1) ||
                                 (ov::is_type<ov::op::internal::GatherCompressed>(node) && input.get_index() == 0) ||
                                 (ov::is_type<ov::op::internal::GatherMatmul>(node) && input.get_index() == 1 &&
-                                 input.get_element_type() == ov::element::gguf_q8_0 &&
+                                 is_raw_expert_type(input.get_element_type()) &&
                                  input.get_partial_shape().rank() == 3 &&
                                  ov::is_type<ov::op::v0::Constant>(input.get_source_output().get_node_shared_ptr())),
                                 "Unsupported raw GGUF consumer: ", node->get_friendly_name(),

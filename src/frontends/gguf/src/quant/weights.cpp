@@ -941,7 +941,7 @@ std::shared_ptr<ov::Node> make_weight_node(const GgufWeight& source) {
         const auto type = tensors.weight.get_element_type();
         const auto& shape = source.shape;
         OPENVINO_ASSERT(type == gguf_raw_element_type(source.qtype) &&
-                    (shape.size() == 2 || (shape.size() == 3 && type == ov::element::gguf_q8_0)) &&
+                    (shape.size() == 2 || (shape.size() == 3 && is_raw_expert_type(type))) &&
                     ov::shape_size(shape) > 0 && shape.back() % type.block_elem_count() == 0,
                         "Unsupported raw GGUF weight contract: ", source.source_name);
         auto constant = std::make_shared<ov::op::v0::Constant>(tensors.weight);
