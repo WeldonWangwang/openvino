@@ -164,8 +164,21 @@ ov_add_test_target(
         OV UNIT GGUF_FE
 )
 
-if(ENABLE_INTEL_GPU AND ENABLE_ONEDNN_FOR_GPU AND GPU_RT_TYPE STREQUAL "OCL")
-    target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_NATIVE_TESTS=1)
+add_dependencies(${TARGET_NAME} openvino_gguf_frontend)
+
+if(TARGET openvino_ir_frontend)
+    add_dependencies(${TARGET_NAME} openvino_ir_frontend)
+endif()
+
+if(ENABLE_INTEL_GPU AND GPU_RT_TYPE STREQUAL "OCL")
+    if(ENABLE_ONEDNN_FOR_GPU)
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_NATIVE_TESTS=1)
+    else()
+        target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_RAW_OCL_TESTS=1)
+    endif()
+    add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)
+elseif(ENABLE_INTEL_GPU AND GPU_RT_TYPE STREQUAL "ZE")
+    target_compile_definitions(${TARGET_NAME} PRIVATE GGUF_GPU_ZE_FALLBACK_TESTS=1)
     add_dependencies(${TARGET_NAME} openvino_intel_gpu_plugin)
 endif()
 

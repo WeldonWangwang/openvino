@@ -4,6 +4,8 @@
 
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 
+#include "transformations/utils/gguf_weights.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -1015,6 +1017,17 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
     OV_ITT_SCOPED_TASK(itt::domains::intel_gpu_plugin, "TransformationsPipeline::apply");
     using const_node_ptr = const std::shared_ptr<const ov::Node>;
 
+    ov::util::lower_gguf_vocab_projection(*func);
+#if !defined(OV_GPU_WITH_OCL_RT)
+    ov::util::lower_gguf_fc(*func,
+                           {ov::element::gguf_q8_0,
+                            ov::element::gguf_q4_0,
+                            ov::element::gguf_q4_1,
+                            ov::element::gguf_q4_k,
+                            ov::element::gguf_q5_k,
+                            ov::element::gguf_q6_k});
+#endif
+
     const auto& defaultPrecisions = ov::pass::low_precision::precision_set::get_int8_support();
     const ov::element::TypeVector supported_woq_types =
         {ov::element::u8, ov::element::i8, ov::element::u4, ov::element::i4, ov::element::u3, ov::element::u2};
@@ -1133,6 +1146,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
             std::vector<ov::element::Type> supported_activation_types{ov::element::f16};
             if (infer_precision == ov::element::f16) {
                 supported_activation_types.insert(supported_activation_types.end(), {ov::element::f32, ov::element::bf16});
+                ov::util::lower_gguf_q8_0_experts(*func);
             }
             manager.register_pass<ov::pass::ConvertTiledMoeBlockToGatherMatmuls>(supported_compressed_weights_types,
                                                                                  supported_activation_types);
@@ -1984,7 +1998,7 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
         });
         manager.register_pass<ov::intel_gpu::KVCacheFusion>();
         manager.register_pass<ov::intel_gpu::FullyConnectedConvertFusion>();
-    #ifdef ENABLE_ONEDNN_FOR_GPU
+    #if defined(OV_GPU_WITH_OCL_RT) || defined(ENABLE_ONEDNN_FOR_GPU)
         manager.register_pass<ov::intel_gpu::RepackGGUFWeightsShuffle>(true);
     #endif
         manager.register_pass<ov::intel_gpu::TransposeFusion>(device_info.supports_immad);
