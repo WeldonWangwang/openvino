@@ -528,12 +528,35 @@ bool fuse_gguf_shared(const NodePtr& root) {
     auto up = routed_projection(activation, 1);
     auto shared = input_op<Multiply>(root, 1);
     auto shared_down = input_op<CompressedFC>(shared);
-    auto shared_view = input_op<Reshape>(shared_down);
+    auto sigmoid = input_op<Sigmoid>(shared, 1);
+    const bool flat = layout_is(root, {1,-1,-1});
+    auto leading_axis = [](const NodePtr& view) {
+        auto axis = input_op<Constant>(view, 1);
+        if (!axis || (axis->get_element_type() != ov::element::i64 && axis->get_element_type() != ov::element::i32) ||
+            ov::shape_size(axis->get_shape()) != 1)
+            return false;
+        const auto value = axis->cast_vector<int64_t>().front();
+        return value == 0 || value == 1;
+    };
+    NodePtr shared_view = input_op<Reshape>(shared_down);
+    if (flat) {
+        if (!shared)
+            return false;
+        auto down_sq = shared->get_input_node_shared_ptr(0);
+        auto scalar_sq = shared->get_input_node_shared_ptr(1);
+        if (!ov::is_type<ov::op::v0::Squeeze>(down_sq) || !ov::is_type<ov::op::v0::Squeeze>(scalar_sq) ||
+            !leading_axis(down_sq) || !leading_axis(scalar_sq))
+            return false;
+        shared_down = input_op<CompressedFC>(down_sq);
+        sigmoid = input_op<Sigmoid>(scalar_sq);
+        shared_view = input_op<Unsqueeze>(shared_down);
+        if (!leading_axis(shared_view))
+            return false;
+    }
     auto shared_act = input_op<Multiply>(shared_view);
     auto shared_silu = input_op<Swish>(shared_act);
     auto shared_gate = input_op<CompressedFC>(shared_silu);
     auto shared_up = input_op<CompressedFC>(shared_act, 1);
-    auto sigmoid = input_op<Sigmoid>(shared, 1);
     auto scalar_mm = input_op<MatMul>(sigmoid);
     auto scalar_view = input_op<Reshape>(scalar_mm, 1);
     auto scalar = input_op<Constant>(scalar_view);
@@ -568,7 +591,8 @@ bool fuse_gguf_shared(const NodePtr& root) {
         gate_in->input_value(0) != up_in->input_value(0) || gate_in->input_value(0) != shared_in->input_value(0) ||
         gate_in->input_value(0) != scalar_mm->input_value(0) || !layout_is(scalar_mm->get_input_node_shared_ptr(0), {1,1,-1,hidden}) ||
         !layout_is(shared_in, {1,-1,hidden}) || !layout_is(shared_view, {1,1,-1,intermediate}) ||
-        !literals(gate_in, 1, {1,-1,hidden}) || !literals(up_in, 1, {1,-1,hidden}) || !literals(out_view, 1, {1,1,-1,hidden}) ||
+        !literals(gate_in, 1, {1,-1,hidden}) || !literals(up_in, 1, {1,-1,hidden}) ||
+        !(flat ? layout_is(out_view, {1,-1,hidden}) : literals(out_view, 1, {1,1,-1,hidden})) ||
         !literals(scalar_view, 1, {1,1,1,hidden}) || scalar->get_shape() != ov::Shape{shape[2]} || scalar->get_element_type() != ov::element::f32)
         return false;
     for (auto proj : {shared_gate, shared_up, shared_down}) {
@@ -613,7 +637,10 @@ bool fuse_gguf_shared(const NodePtr& root) {
     auto fused = std::make_shared<MoE>(inputs, config);
     if (!RepackGGUFMoEWeights().apply(fused))
         return false;
-    auto result = std::make_shared<Convert>(reshape(fused, {1,1,-1,hidden}), root->get_output_element_type(0));
+    NodePtr output = fused;
+    if (!flat)
+        output = reshape(fused, {1,1,-1,hidden});
+    auto result = std::make_shared<Convert>(output, root->get_output_element_type(0));
     result->set_friendly_name(root->get_friendly_name());
     ov::copy_runtime_info(root, {fused, result});
     ov::replace_node(root, result);

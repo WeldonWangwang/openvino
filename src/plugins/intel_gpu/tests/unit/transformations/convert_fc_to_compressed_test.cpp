@@ -27,6 +27,8 @@
 #include "plugin/transformations/repack_gguf_moe_weights.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "ov_ops/moe_compressed.hpp"
+#include "ov_ops/gather_matmul.hpp"
+#include "openvino/opsets/opset13.hpp"
 
 #include <array>
 #include <cstring>
@@ -151,6 +153,102 @@ TEST(GGUFRepack, LeavesIneligibleWeightsUnchanged) {
         EXPECT_EQ(fc->get_input_node_shared_ptr(1), raw);
     }
 }
+
+namespace {
+enum class SharedLayout { original, paged, wrong_axis, different_hidden };
+
+void check_shared_fusion(SharedLayout layout) {
+    namespace ops = ov::opset13;
+    using Output = ov::Output<ov::Node>;
+    using GatherMM = ov::op::internal::GatherMatmul;
+    using SharedFC = ov::op::internal::FullyConnectedCompressed;
+    const bool flat = layout != SharedLayout::original;
+    const bool eligible = layout == SharedLayout::original || layout == SharedLayout::paged;
+    const ov::Dimension tokens = layout == SharedLayout::wrong_axis ? ov::Dimension(1) : ov::Dimension::dynamic();
+    auto dims = [](std::vector<int64_t> values) {
+        return ops::Constant::create(ov::element::i64, ov::Shape{values.size()}, values);
+    };
+    auto view = [&](Output input, std::vector<int64_t> shape) {
+        return std::make_shared<ops::Reshape>(input, dims(shape), false);
+    };
+    auto permute = [&](Output input, std::vector<int64_t> axes) {
+        return std::make_shared<ops::Transpose>(input, dims(axes));
+    };
+    auto hidden = std::make_shared<ops::Parameter>(ov::element::f32, ov::PartialShape{1, 1, tokens, 512});
+    auto indices = std::make_shared<ops::Parameter>(ov::element::i32, ov::PartialShape{1, 1, tokens, 2});
+    auto routing = std::make_shared<ops::Parameter>(ov::element::f32, ov::PartialShape{1, tokens, 2, 1});
+    ov::ParameterVector parameters{hidden, indices, routing};
+    auto absent = std::make_shared<ops::Constant>(ov::element::f32, ov::Shape{0});
+    ov::NodeVector raw_weights;
+    auto weight = [&](ov::element::Type type, ov::Shape shape) {
+        auto raw = std::make_shared<ops::Constant>(type, shape);
+        raw_weights.push_back(raw);
+        return raw;
+    };
+    auto routed = [&](Output input, size_t width, size_t depth, ov::element::Type type) {
+        auto proj = std::make_shared<GatherMM>(input, weight(type, {4, width, depth}), view(indices, {-1, 2}), absent);
+        return view(permute(proj, {1, 0, 2}), {1, -1, 2, static_cast<int64_t>(width)});
+    };
+    auto input = view(hidden, {1, -1, 512});
+    auto gate = routed(input, 256, 512, ov::element::gguf_q4_k);
+    auto up = routed(input, 256, 512, ov::element::gguf_q4_k);
+    auto activation = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(gate), up);
+    auto down = routed(permute(view(activation, {-1, 2, 256}), {1, 0, 2}), 512, 256, ov::element::gguf_q6_k);
+    auto weighted = std::make_shared<ops::Multiply>(down, routing);
+    auto sum = std::make_shared<ops::ReduceSum>(permute(weighted, {0, 1, 3, 2}), dims({-1}), true);
+    auto shared = [&](Output data, size_t width, size_t depth) {
+        return std::make_shared<SharedFC>(data, weight(ov::element::gguf_q8_0, {width, depth}), absent, absent, absent);
+    };
+    auto shared_input = input;
+    if (layout == SharedLayout::different_hidden) {
+        parameters.push_back(std::make_shared<ops::Parameter>(ov::element::f32, hidden->get_partial_shape()));
+        shared_input = view(parameters.back(), {1, -1, 512});
+    }
+    auto shared_gate = shared(shared_input, 256, 512);
+    auto shared_up = shared(shared_input, 256, 512);
+    auto shared_act = std::make_shared<ops::Multiply>(std::make_shared<ops::Swish>(shared_gate), shared_up);
+    Output expanded = flat ? Output(std::make_shared<ops::Unsqueeze>(shared_act, dims({1})))
+                           : Output(view(shared_act, {1, 1, -1, 256}));
+    Output shared_down = shared(expanded, 512, 256);
+    auto scalar = std::make_shared<ops::Constant>(ov::element::f32, ov::Shape{512});
+    auto logits = std::make_shared<ops::MatMul>(hidden, view(scalar, {1, 1, 1, 512}), false, true);
+    Output scale = std::make_shared<ops::Sigmoid>(logits);
+    if (flat) {
+        shared_down = std::make_shared<ops::Squeeze>(shared_down, dims({1}));
+        scale = std::make_shared<ops::Squeeze>(scale, dims({layout == SharedLayout::wrong_axis ? 2 : 1}));
+    }
+    auto reduced = flat ? view(sum, {1, -1, 512}) : view(sum, {1, 1, -1, 512});
+    auto root = std::make_shared<ops::Add>(reduced, std::make_shared<ops::Multiply>(shared_down, scale));
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{root}, parameters);
+    const auto expected = root->get_output_partial_shape(0);
+    ov::pass::Manager manager;
+    manager.register_pass<FuseGGUFMoEShared>();
+    manager.run_passes(model);
+    EXPECT_EQ(model->get_output_partial_shape(0), expected);
+    EXPECT_EQ(model->get_output_element_type(0), ov::element::f32);
+    size_t fused_count = 0, gather_count = 0;
+    for (auto node : model->get_ordered_ops()) {
+        gather_count += ov::is_type<GatherMM>(node);
+        if (ov::is_type<ov::op::internal::MOECompressed>(node)) {
+            ++fused_count;
+            ASSERT_EQ(node->get_input_size(), 22u);
+            for (size_t port : {3, 6, 9, 12, 15, 18})
+                EXPECT_EQ(node->get_input_node_shared_ptr(port)->get_rt_info().count("intel_gpu_gguf_moe_weights_sg"), 1u);
+        }
+    }
+    EXPECT_EQ(fused_count, eligible ? 1u : 0u);
+    EXPECT_EQ(gather_count, eligible ? 0u : 3u);
+    if (!eligible)
+        EXPECT_EQ(model->get_results().front()->get_input_node_shared_ptr(0), root);
+    for (const auto& raw : raw_weights)
+        EXPECT_EQ(raw->get_rt_info().count("intel_gpu_gguf_moe_weights_sg"), 0u);
+}
+}  // namespace
+
+TEST(GGUFMoEFusion, OriginalFourDimensionalOutput) { check_shared_fusion(SharedLayout::original); }
+TEST(GGUFMoEFusion, PagedThreeDimensionalOutput) { check_shared_fusion(SharedLayout::paged); }
+TEST(GGUFMoEFusion, RejectsTokenSqueezeAxis) { check_shared_fusion(SharedLayout::wrong_axis); }
+TEST(GGUFMoEFusion, RejectsDifferentSharedHidden) { check_shared_fusion(SharedLayout::different_hidden); }
 
 TEST(GGUFMoERepack, PreservesExpertLayoutAndIsIdempotent) {
     using MOECompressed = ov::op::internal::MOECompressed;
