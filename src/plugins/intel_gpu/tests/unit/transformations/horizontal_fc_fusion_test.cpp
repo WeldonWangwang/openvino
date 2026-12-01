@@ -10,6 +10,7 @@
 
 #include <string>
 #include <memory>
+#include <cstdlib>
 #include <cstring>
 
 #include "openvino/core/model.hpp"
@@ -61,6 +62,15 @@ TEST_P(FullyConnectedHorizontalFusionGGUFFormats, PreservesRawRowsAndOutputOrder
     ov::pass::Manager manager;
     manager.register_pass<FullyConnectedHorizontalFusion>();
     manager.run_passes(model);
+    const auto* q8_option = std::getenv("OV_GPU_GGUF_Q8_QKV_FUSION");
+    if (type == ov::element::gguf_q8_0 && (!q8_option || std::string(q8_option) != "1")) {
+        for (size_t index = 0; index < results.size(); ++index) {
+            const auto fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(results[index]->get_input_node_shared_ptr(0));
+            ASSERT_TRUE(fc);
+            EXPECT_EQ(fc->get_input_node_shared_ptr(1), weights[index]);
+        }
+        return;
+    }
     std::shared_ptr<ov::Node> fused_fc;
     for (size_t index = 0; index < results.size(); ++index) {
         const auto split = ov::as_type_ptr<ov::op::v1::VariadicSplit>(results[index]->get_input_node_shared_ptr(0));

@@ -4,6 +4,7 @@
 
 #include "fc_horizontal_fusion.hpp"
 
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string_view>
@@ -18,6 +19,9 @@
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/multiply.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/variadic_split.hpp"
 #include "openvino/opsets/opset1_decl.hpp"
@@ -73,7 +77,9 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
     if (fuse_mlp_swiglu) {
         min_num_fcs_to_fuse = 2;
     }
-    auto is_target_pattern = [min_num_fcs_to_fuse](const Output<Node>& output) {
+    const auto* q8_option = std::getenv("OV_GPU_GGUF_Q8_QKV_FUSION");
+    const bool fuse_q8_qkv = q8_option && std::string_view(q8_option) == "1";
+    auto is_target_pattern = [min_num_fcs_to_fuse, fuse_q8_qkv](const Output<Node>& output) {
         const int max_num_fcs_to_fuse = 3;
         // Currently this pass targets only compressed FCs (QKV) on dynamic generative models
         // inputs: input, weight, bias, scale, [zp]
@@ -100,7 +106,7 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
         }
         const auto weight_type = fc->get_input_element_type(1);
         const bool gguf_qkv = weight_type.is_gguf_block();
-        if (gguf_qkv && weight_type != ov::element::gguf_q4_1) {
+        if (gguf_qkv && weight_type != ov::element::gguf_q4_1 && !(fuse_q8_qkv && weight_type == ov::element::gguf_q8_0)) {
             return false;
         }
         size_t user_fc_count = 0;
@@ -429,6 +435,44 @@ FullyConnectedHorizontalFusion::FullyConnectedHorizontalFusion(bool fuse_mlp_swi
 
         // Split output and connect to the orig users
         auto split_name = fc_nodes[0]->get_friendly_name() + "_split";
+        const auto* restore_option = std::getenv("OV_GPU_GGUF_Q8_QKV_RESTORE_FIRST");
+        if (weight_dtype == ov::element::gguf_q8_0 && restore_option && std::string_view(restore_option) == "1") {
+            ov::NodeVector restores;
+            ov::Output<ov::Node> prefix;
+            const auto flat = ov::as_type_ptr<ov::op::v1::Reshape>(input.get_node_shared_ptr());
+            const auto equals = [](const ov::Output<ov::Node>& port, int64_t value) {
+                const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(port.get_node_shared_ptr());
+                return constant && constant->get_element_type() == ov::element::i64 && constant->get_shape() == ov::Shape{1} &&
+                       constant->cast_vector<int64_t>().front() == value;
+            };
+            for (size_t idx = 0; flat && idx < fc_nodes.size(); ++idx) {
+                const auto users = fc_nodes[idx]->get_users();
+                const auto restore = users.size() == 1 ? ov::as_type_ptr<ov::op::v1::Reshape>(users.front()) : nullptr;
+                if (!restore || restore->get_special_zero() || restore->input_value(0) != fc_nodes[idx]->output(0)) break;
+                const auto shape = ov::as_type_ptr<ov::op::v0::Concat>(restore->get_input_node_shared_ptr(1));
+                if (!shape || shape->get_axis() != 0 || shape->get_input_size() != 2 || !equals(shape->input_value(1), orig_n_sizes[idx])) break;
+                const auto slice = ov::as_type_ptr<ov::op::v8::Slice>(shape->get_input_node_shared_ptr(0));
+                if (!slice || (slice->get_input_size() == 5 && !equals(slice->input_value(4), 0)) || !equals(slice->input_value(1), 0) ||
+                    !equals(slice->input_value(2), flat->get_input_partial_shape(0).size()-1) || !equals(slice->input_value(3), 1)) break;
+                const auto source = ov::as_type_ptr<ov::op::v3::ShapeOf>(slice->get_input_node_shared_ptr(0));
+                if (!source || source->input_value(0) != flat->input_value(0)) break;
+                prefix = shape->input_value(0);
+                restores.push_back(restore);
+            }
+            if (restores.size() == fc_nodes.size()) {
+                auto width = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {fused_weight->get_shape()[0]});
+                auto shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, width}, 0);
+                auto restored = std::make_shared<ov::op::v1::Reshape>(new_fc, shape, false);
+                auto axis = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {restored->get_output_partial_shape(0).size()-1});
+                auto lengths = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{orig_n_sizes.size()}, orig_n_sizes);
+                auto split = std::make_shared<ov::op::v1::VariadicSplit>(restored, axis, lengths);
+                split->set_friendly_name(split_name + "_after_restore");
+                ov::copy_runtime_info(restores, {restored, split});
+                for (size_t idx = 0; idx < restores.size(); ++idx)
+                    ov::replace_output_update_name(restores[idx]->output(0), split->output(idx));
+                return true;
+            }
+        }
         auto axis_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {new_fc->get_output_partial_shape(0).size() - 1});
         auto split_size = fc_nodes.size();
         auto split_const = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{split_size}, orig_n_sizes);

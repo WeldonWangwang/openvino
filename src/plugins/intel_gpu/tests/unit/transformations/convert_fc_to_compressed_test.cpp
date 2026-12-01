@@ -612,6 +612,52 @@ TEST(GGUFConversion, BiasIsAnAddOutsideShapeRestoreAndZeroBiasIsRemoved) {
     }
 }
 
+TEST(GGUFConversion, RestoreChangesOnlyLastDimensionWithoutNarrowing) {
+    for (size_t rank : {2, 3, 4, 5}) {
+        SCOPED_TRACE(rank);
+        auto shape = ov::PartialShape::dynamic(rank);
+        shape[rank - 1] = 256;
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, shape);
+        auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{32, 256});
+        auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
+        auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(input, weight, absent, absent, absent, ov::element::f16);
+        auto graph = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{input});
+        ov::pass::Manager conversion;
+        conversion.register_pass<ConvertGGUFFullyConnectedCompressed>();
+        conversion.run_passes(graph);
+        auto result = graph->get_results().front()->get_input_node_shared_ptr(0);
+        if (rank <= 3) {
+            ASSERT_TRUE(ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(result));
+            EXPECT_EQ(result->input_value(0), input->output(0));
+            continue;
+        }
+        ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(result));
+        auto dimensions = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{rank});
+        size_t replaced = 0;
+        for (auto node : graph->get_ordered_ops()) {
+            if (ov::is_type<ov::op::v3::ShapeOf>(node) && node->input_value(0) == input->output(0)) {
+                ASSERT_EQ(node->get_output_element_type(0), ov::element::i64);
+                node->output(0).replace(dimensions->output(0));
+                ++replaced;
+            }
+        }
+        ASSERT_EQ(replaced, 1u);
+        ov::Model expression(ov::OutputVector{result->input_value(1)}, ov::ParameterVector{dimensions});
+        const int64_t wide = int64_t{1} << 32;
+        for (const int64_t batch : {int64_t{0}, int64_t{2}, wide + 1}) {
+            std::vector<int64_t> values(rank, 1);
+            values.front() = batch;
+            values[rank - 2] = wide + 3;
+            values.back() = 256;
+            ov::Tensor source(ov::element::i64, {rank}, values.data());
+            ov::TensorVector outputs{ov::Tensor(ov::element::i64, {rank})};
+            ASSERT_TRUE(expression.evaluate(outputs, {source}));
+            values.back() = 32;
+            EXPECT_EQ(std::vector<int64_t>(outputs[0].data<int64_t>(), outputs[0].data<int64_t>() + rank), values);
+        }
+    }
+}
+
 TEST(GGUFConversion, RankFourSwishMovesBeforeRestoreWithDynamicBatch) {
     for (const auto& precision : {ov::element::f16, ov::element::f32}) {
         for (size_t scenario = 0; scenario < 5; ++scenario) {

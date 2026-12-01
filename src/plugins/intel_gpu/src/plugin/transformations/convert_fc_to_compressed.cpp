@@ -5,7 +5,9 @@
 #include "convert_fc_to_compressed.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
+#include <string_view>
 
 #include "compressed_weights_pattern.hpp"
 #include "graph/impls/cm/fully_connected_woq_u2_gnk.hpp"
@@ -19,6 +21,7 @@
 #include "openvino/op/constant.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/scatter_update.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/reshape.hpp"
@@ -480,6 +483,10 @@ ConvertFullyConnectedToFullyConnectedCompressed::ConvertFullyConnectedToFullyCon
 
 ConvertGGUFFullyConnectedCompressed::ConvertGGUFFullyConnectedCompressed() {
     auto fc_m = wrap_type<ov::op::internal::FullyConnectedCompressed>();
+    const auto* q8_option = std::getenv("OV_GPU_GGUF_Q8_QKV_FUSION");
+    const bool share_q8_flatten = q8_option && std::string_view(q8_option) == "1";
+    const auto* shape_option = std::getenv("OV_GPU_GGUF_FC_SHAPE_UPDATE");
+    const bool update_shape = shape_option && std::string_view(shape_option) == "1";
     ov::matcher_pass_callback callback = [OV_CAPTURE_CPY_AND_THIS](ov::pass::pattern::Matcher& matcher) {
         auto fc = ov::as_type_ptr<ov::op::internal::FullyConnectedCompressed>(matcher.get_match_root());
         if (!fc || transformation_callback(fc) || !fc->get_input_element_type(1).is_gguf_block()) {
@@ -503,13 +510,34 @@ ConvertGGUFFullyConnectedCompressed::ConvertGGUFFullyConnectedCompressed() {
             auto scalar = [](int64_t value) {
                 return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {value});
             };
-            auto prefix = std::make_shared<ov::op::v8::Slice>(shape, scalar(0), scalar(rank.get_length() - 1), scalar(1));
-            restore_shape = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{prefix, scalar(static_cast<int64_t>(weight_shape[0]))}, 0);
+            if (update_shape) {
+                restore_shape = std::make_shared<ov::op::v3::ScatterUpdate>(shape,
+                                                                            scalar(rank.get_length() - 1),
+                                                                            scalar(static_cast<int64_t>(weight_shape[0])),
+                                                                            scalar(0));
+            } else {
+                auto prefix = std::make_shared<ov::op::v8::Slice>(shape, scalar(0), scalar(rank.get_length() - 1), scalar(1));
+                restore_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, scalar(static_cast<int64_t>(weight_shape[0]))}, 0);
+                ov::copy_runtime_info(fc, prefix);
+            }
             auto flat_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2},
                                                          std::vector<int64_t>{-1, static_cast<int64_t>(weight_shape[1])});
-            activation = std::make_shared<ov::op::v1::Reshape>(activation, flat_shape, false);
-            ov::copy_runtime_info(fc, {shape, prefix, restore_shape, activation.get_node_shared_ptr()});
+            std::shared_ptr<ov::op::v1::Reshape> flatten;
+            if (share_q8_flatten && weight.get_element_type() == ov::element::gguf_q8_0) {
+                for (const auto& target : activation.get_target_inputs()) {
+                    auto sibling = ov::as_type_ptr<ov::op::v1::Reshape>(target.get_node()->shared_from_this());
+                    if (!sibling || target.get_index() != 0 || sibling->get_special_zero())
+                        continue;
+                    auto pattern = ov::as_type_ptr<ov::op::v0::Constant>(sibling->get_input_node_shared_ptr(1));
+                    if (pattern && pattern->get_element_type() == ov::element::i64 && pattern->get_shape() == flat_shape->get_shape() &&
+                        pattern->cast_vector<int64_t>() == flat_shape->cast_vector<int64_t>()) {
+                        flatten = sibling;
+                        break;
+                    }
+                }
+            }
+            activation = flatten ? flatten : std::make_shared<ov::op::v1::Reshape>(activation, flat_shape, false);
+            ov::copy_runtime_info(fc, {shape, restore_shape, activation.get_node_shared_ptr()});
         }
         ov::Output<ov::Node> bias = fc->input_value(2);
         bool has_bias = !is_empty_optional(bias) && !ov::is_type<ov::intel_gpu::op::Placeholder>(bias.get_node_shared_ptr());
