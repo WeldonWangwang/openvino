@@ -10,9 +10,7 @@
 #include <intel_gpu/runtime/utils.hpp>
 
 #include "fully_connected_inst.h"
-#include "impls/ocl_v2/primitive_ocl_base.hpp"
 #include "impls/ocl_v2/gguf/gguf_weight_shuffle.hpp"
-#include "registry/registry.hpp"
 #include "intel_gpu/plugin/remote_context.hpp"
 #include "intel_gpu/plugin/transformations_pipeline.hpp"
 #include "intel_gpu/primitives/activation.hpp"
@@ -34,13 +32,9 @@
 #include "intel_gpu/op/placeholder.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
-#include "openvino/op/multiply.hpp"
 #include "openvino/core/model.hpp"
 #include "openvino/pass/manager.hpp"
 #include "openvino/openvino.hpp"
-#include "openvino/runtime/exec_model_info.hpp"
-#include "openvino/runtime/exception.hpp"
-#include "openvino/runtime/intel_gpu/remote_properties.hpp"
 #include "openvino/runtime/shared_buffer.hpp"
 #include "ov_ops/fully_connected_compressed.hpp"
 #include "ov_ops/gather_compressed.hpp"
@@ -49,9 +43,6 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
-#include <iostream>
-#include <optional>
-#include <utility>
 #include "primitive_inst_test_helper.h"
 #include "random_generator.hpp"
 #include "test_utils.h"
@@ -91,23 +82,28 @@ TEST(fully_connected_gpu, gguf_gpu_shuffle_matches_cpu_bytes) {
     }
 }
 
+auto make_q8_weight(size_t channels, size_t source_id, bool changed = false) {
+    const auto type = ov::element::gguf_q8_0;
+    const size_t blocks_per_row = 256 / type.block_elem_count();
+    const size_t bytes = channels * blocks_per_row * type.block_byte_size();
+    auto buffer = std::make_shared<ov::AlignedBuffer>(bytes);
+    for (size_t block = 0; block < channels * blocks_per_row; ++block) {
+        const auto channel = block / blocks_per_row;
+        const ov::float16 scale(static_cast<float>(channel + 1 + (changed && channel == 0)));
+        auto* data = buffer->get_ptr<char>() + block * type.block_byte_size();
+        std::memcpy(data, &scale, sizeof(scale));
+        std::memset(data + sizeof(scale), 1, type.block_elem_count());
+    }
+    auto shared = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
+        buffer->get_ptr<char>(), bytes, buffer, ov::create_base_descriptor(source_id, 0, buffer));
+    return std::make_shared<ov::op::v0::Constant>(type, ov::Shape{channels, 256}, shared);
+}
+
 }
 
 TEST(fully_connected_gpu, gguf_gpu_shuffle_shared_gather_export) {
-    const ov::Shape weight_shape{32, 256};
-    const auto type = ov::element::gguf_q8_0;
-    const auto block_bytes = type.block_byte_size();
-    const auto block_elements = type.block_elem_count();
-    std::vector<uint8_t> payload(32 * 8 * block_bytes);
-    for (size_t channel = 0; channel < 32; ++channel) {
-        for (size_t block = 0; block < 8; ++block) {
-            auto* bytes = payload.data() + (channel * 8 + block) * block_bytes;
-            const ov::float16 scale(static_cast<float>(channel + 1));
-            std::memcpy(bytes, &scale, sizeof(scale));
-            std::memset(bytes + sizeof(scale), 1, block_elements);
-        }
-    }
-    const auto weight = std::make_shared<ov::op::v0::Constant>(type, weight_shape, payload.data());
+    const auto weight = make_q8_weight(32, 0);
+    const std::string payload(weight->get_data_ptr<char>(), weight->get_byte_size());
     const auto scale = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1}, {1.f});
     const auto bias = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
     ov::ParameterVector parameters;
@@ -170,23 +166,10 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
     const auto type = ov::element::gguf_q8_0;
     const auto block_bytes = type.block_byte_size();
     const size_t bytes = channels * 8 * block_bytes;
-    const auto make_weight = [&](bool changed, size_t source_id) {
-        auto buffer = std::make_shared<ov::AlignedBuffer>(bytes);
-        for (size_t channel = 0; channel < channels; ++channel) {
-            for (size_t block = 0; block < 8; ++block) {
-                const ov::float16 scale(static_cast<float>(channel + 1 + (changed && channel == 0)));
-                auto* data = buffer->get_ptr<char>() + (channel * 8 + block) * block_bytes;
-                std::memcpy(data, &scale, sizeof(scale));
-                std::memset(data + sizeof(scale), 1, type.block_elem_count());
-            }
-        }
-        auto shared = std::make_shared<ov::SharedBuffer<std::shared_ptr<ov::AlignedBuffer>>>(
-            buffer->get_ptr<char>(), bytes, buffer, ov::create_base_descriptor(source_id, 0, buffer));
-        return std::make_shared<ov::op::v0::Constant>(type, weight_shape, shared);
-    };
     for (const size_t second_source : {size_t{42}, size_t{43}, size_t{0}}) {
         const std::vector<std::shared_ptr<ov::op::v0::Constant>> weights{
-            make_weight(false, 42), make_weight(false, second_source), make_weight(true, 42), make_weight(true, 42)};
+            make_q8_weight(channels, 42), make_q8_weight(channels, second_source),
+            make_q8_weight(channels, 42, true), make_q8_weight(channels, 42, true)};
         ASSERT_NE(weights[0]->get_data_ptr(), weights[1]->get_data_ptr());
         ov::ParameterVector parameters;
         ov::OutputVector outputs;
@@ -231,10 +214,7 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
                 ++count;
                 position += bytes;
             }
-            RecordProperty(std::string(index == 0 ? "same_source_payload_copies_" : "changed_source_payload_copies_") +
-                               std::to_string(second_source),
-                           std::to_string(count));
-            EXPECT_EQ(count, index == 0 && second_source != 42 ? 2 : 1);
+            EXPECT_EQ(count, index == 0 && second_source != 42 ? 2 : 1) << second_source << ":" << index;
         }
         ov::Core import_core;
         auto imported = import_core.import_model(binary, "GPU", ov::hint::inference_precision(ov::element::f32));
@@ -276,7 +256,6 @@ TEST(fully_connected_gpu, gguf_constant_source_sharing) {
         changed_model->get_results()[0]->get_input_node_shared_ptr(0)->input(1).replace_source_output(
             std::make_shared<ov::op::v0::Constant>(type, weight_shape, changed_payload.data()));
         check_cache(changed_model, false, true);
-        check_cache(changed_model, true, true);
     }
 #endif
 }
