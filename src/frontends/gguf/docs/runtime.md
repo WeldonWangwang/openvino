@@ -286,25 +286,6 @@ provenance and complete-model external IR remain separate acceptance work. Other
 operations in the table do not gain IR support from this path. Compiled-model export, import and
 caching are plugin-specific; test them on the target device. In-process conversion needs no IR.
 
-The first local Qwen3.5-9B attempt was blocked before serialization: the converted graph contained
-234 raw Constants, 233 raw FCs and one raw Gather, but none of its raw Constants has external-source
-annotations. The native loader supplies the existing external-weight table to WeightStore, while
-DecoderBuilder previously omitted GraphEmitter's optional external-weight argument. The minimal
-fix passes that existing pointer through the decoder factory and constructor without changing
-model calculations. The first failed attempt remains separate evidence, not a successful export.
-
-A historical strict short-history replay exported the graph with 194 externally referenced raw
-Constants; the other 40 unannotated raw Constants remained in ordinary BIN. Reading that hybrid
-Qwen3.5 graph on the earlier build required explicitly registering the internal GatedDeltaNet operation
-with `core.add_extension(std::make_shared<ov::OpExtension<ov::op::internal::GatedDeltaNet>>())`
-before `read_model`. The current reader restores it directly. On the historical build with
-registration, all 13 full-vocabulary logits rows matched
-the direct-GGUF baseline bitwise, retaining the original CPU-reference gates. That result covers
-one GPU request/stream, F16 inference/KV and activation DQ disabled on the tested build, not
-default-zero-point schedules,
-other devices/versions, LLMPipeline or general internal-op IR support. The current architecture
-accuracy test does not replay complete-checkpoint IR.
-
 For newly compiled GPU GGUF models, eligible OCL weights are shuffled and the oneDNN prefill
 fallback uses FP16 weight transcode without activation DQ. GPU GGUF implementations serialize
 their execution-selection state with the compiled kernels, including OCL shuffle flags, prefill
@@ -365,25 +346,10 @@ weights into BIN. This prevents stale compiled-cache reuse when the source path,
 shape stay unchanged but the payload changes. It does not establish full-checkpoint cache support,
 cross-version or weightless/encrypted compatibility.
 
-Historical Qwen3.5 GPU checkpoint runs exposed a request-isolation failure: isolated reset/replay
-matched bitwise, but some interleaved logits differed even though the peer's 64 state arrays
-survived the other request's reset unchanged. The current architecture accuracy test retains the
-CPU-reference comparison but no longer drives this cross-process cache diagnostic.
-
-This checkpoint isolation issue is deferred, not waived. It does not block unrelated GGUF GPU
-migration work scoped to one InferRequest and one stream, with no interleaving between different
-requests. It does block claiming complete-checkpoint multi-request isolation, including serial
-interleaving; multi-request or concurrent deployment requires a separate fix and acceptance.
-Small-graph or stateless multi-stream results do not override this restriction, and separate
-compiled models are not a validated workaround here.
-
-A separate local public ReadValue/Assign control also reproduced GPU request-switching failures
-without GGUF. State-object identity binding and per-execution Assign layout synchronization were
-evaluated as diagnostic probes, but did not resolve the Qwen3.5 checkpoint failure. Both generic
-GPU changes and their added memory regression have been withdrawn from this migration. Their
-small-control passes and the checkpoint's 22 bitwise failures under those probes remain historical
-evidence, not validation of the current code. No generic GPU state-management fix is retained;
-the checkpoint isolation check remains unaccepted.
+Real-checkpoint GPU accuracy coverage is limited to one request and one stream against the CPU
+logits reference. It does not validate complete-checkpoint IR/cache replay or isolation between
+requests, including serial interleaving. Small-graph multi-stream tests do not establish that
+isolation, and separate compiled models are not a validated workaround.
 
 A new internal-op path should keep a public-op reference path where practical, test both against
 the same oracle and update the table above. Frontend placeholders need a normalization lowering.

@@ -16,6 +16,8 @@
 
 namespace intel_npu {
 
+std::shared_ptr<ov::Model> clone_with_compatible_gguf_weights(const std::shared_ptr<const ov::Model>& model);
+
 /**
  * @brief Decides whether a model with at least one dynamic non-batch dimension (bounded or unbounded) in its inputs
  * should be compiled with the 'HostCompile_Interpreter' compilation mode. Only the inputs are inspected, since the

@@ -11,6 +11,7 @@
 #include "common/utils.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/matmul.hpp"
 #include "openvino/op/parameter.hpp"
@@ -73,6 +74,8 @@ TEST_P(TestPluginCompilerCompilationNPU, compileAndQueryGGUFFileWeights) {
             std::memset(packed.data() + offset + sizeof(scale), 0, sizeof(scale));
         }
         auto bytes = ov::op::v0::Constant::create(ov::element::u8, {packed.size()}, packed);
+        const auto& attribute_type = ov::WeightlessCacheAttribute::get_type_info_static();
+        bytes->get_rt_info()[attribute_type] = ov::WeightlessCacheAttribute(bytes->get_byte_size(), 0, ov::element::u8);
         auto weights = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
                                                                        ov::Shape{channels, width},
                                                                        ov::frontend::gguf::GGUF_TYPE_Q4_K,
@@ -91,8 +94,15 @@ TEST_P(TestPluginCompilerCompilationNPU, compileAndQueryGGUFFileWeights) {
         ov::CompiledModel compiledModel;
         OV_ASSERT_NO_THROW(compiledModel = core->compile_model(model, target_device, configuration));
         EXPECT_EQ(compiledModel.output().get_shape(), (ov::Shape{1, channels}));
+
+        auto weightless_config = configuration;
+        weightless_config.insert(ov::enable_weightless(true));
+        OV_ASSERT_NO_THROW(compiledModel = core->compile_model(model, target_device, weightless_config));
+        EXPECT_EQ(compiledModel.output().get_shape(), (ov::Shape{1, channels}));
         EXPECT_EQ(model->get_results().front()->get_input_node_shared_ptr(0), projection);
         EXPECT_EQ(projection->get_input_node_shared_ptr(1), weights);
+        EXPECT_EQ(weights->get_input_node_shared_ptr(0), bytes);
+        EXPECT_EQ(bytes->get_rt_info().at(attribute_type).as<ov::WeightlessCacheAttribute>().bin_offset, 0u);
     }
 }
 

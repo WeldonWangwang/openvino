@@ -14,6 +14,8 @@
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
 #include "openvino/runtime/allocator.hpp"
+#include "transformations.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 namespace {
 
@@ -417,7 +419,11 @@ std::shared_ptr<IGraph> IBlobFormatImporter::create_graph(const ov::SoPtr<IEngin
         weights_source;
     if (init_schedules.has_value()) {
         if (m_original_model) {
-            weights_source = std::move(m_original_model);
+            if (ov::pass::is_gguf_file_model(*m_original_model)) {
+                weights_source = std::shared_ptr<const ov::Model>(clone_with_compatible_gguf_weights(m_original_model));
+            } else {
+                weights_source = std::move(m_original_model);
+            }
         } else if (!m_config.get<WEIGHTS_PATH>().empty()) {
             weights_source = std::make_pair<>(m_config.get<WEIGHTS_PATH>(), core);
         } else {

@@ -40,14 +40,6 @@ constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model:";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
 
-std::shared_ptr<ov::Model> clone_with_compatible_gguf_weights(const std::shared_ptr<const ov::Model>& model) {
-    auto cloned_model = model->clone();
-    if (ov::pass::is_gguf_file_model(*cloned_model)) {
-        ov::pass::ConvertGGUFFileWeights().run_on_model(cloned_model);
-    }
-    return cloned_model;
-}
-
 /**
  * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an error is
  * thrown. The weights separation flow in its current state cannot work without this attribuite.

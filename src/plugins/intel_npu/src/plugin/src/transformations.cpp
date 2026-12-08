@@ -6,14 +6,63 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <sstream>
+#include <unordered_set>
 
 #include "intel_npu/utils/utils.hpp"
 #include "openvino/core/layout.hpp"
+#include "openvino/core/rt_info/weightless_caching_attributes.hpp"
+#include "openvino/op/constant.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/result.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 namespace intel_npu {
+
+std::shared_ptr<ov::Model> clone_with_compatible_gguf_weights(const std::shared_ptr<const ov::Model>& model) {
+    auto cloned_model = model->clone();
+    if (!ov::pass::is_gguf_file_model(*cloned_model)) {
+        return cloned_model;
+    }
+
+    const auto& attribute_type = ov::WeightlessCacheAttribute::get_type_info_static();
+    const auto original_nodes = cloned_model->get_ordered_ops();
+    std::unordered_set<const ov::Node*> original_constants;
+    std::set<size_t> used_offsets;
+    for (const auto& node : original_nodes) {
+        if (ov::is_type<ov::op::v0::Constant>(node)) {
+            original_constants.insert(node.get());
+            const auto& info = node->get_rt_info();
+            if (const auto attr = info.find(attribute_type); attr != info.end()) {
+                used_offsets.insert(attr->second.as<ov::WeightlessCacheAttribute>().bin_offset);
+            }
+        }
+    }
+
+    if (!ov::pass::ConvertGGUFFileWeights().run_on_model(cloned_model)) {
+        return cloned_model;
+    }
+
+    size_t offset = 0;
+    for (const auto& node : cloned_model->get_ordered_ops()) {
+        const auto constant = ov::as_type_ptr<ov::op::v0::Constant>(node);
+        if (!constant || original_constants.count(node.get()) != 0 || constant->get_element_type().size() == 0 ||
+            constant->get_byte_size() / constant->get_element_type().size() < 16) {
+            continue;
+        }
+        auto& info = constant->get_rt_info();
+        if (info.count(attribute_type) != 0) {
+            continue;
+        }
+        while (used_offsets.count(offset) != 0) {
+            ++offset;
+        }
+        info[attribute_type] =
+            ov::WeightlessCacheAttribute(constant->get_byte_size(), offset++, constant->get_element_type());
+    }
+    return cloned_model;
+}
 
 bool should_use_host_compile_interpreter(const std::shared_ptr<const ov::Model>& model,
                                          ov::intel_npu::CompilerType compilerType,

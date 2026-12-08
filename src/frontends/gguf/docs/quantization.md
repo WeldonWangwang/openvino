@@ -149,29 +149,16 @@ with a byte Constant, logical shape and source name. Ordinary floating-point wei
 ordinary tensors. No per-load precision or device switch is required. In GenAI,
 `GGUF_READER="FRONTEND"` selects this frontend; `GGUF_READER="LEGACY"` selects the separate reader.
 
-CPU converts the weights on its private compile model. Intel GPU keeps native blocks only
+CPU and NPU convert the weights on a private model copy. Intel GPU keeps native blocks only
 on a supported OpenCL device when every weight use is eligible. The native weight types are
 Q4_K, Q5_K, Q6_K and Q8_0. A full column permutation on a matrix input can be represented by
 the inverse permutation on the activation. Partial or repeated column selections, unsupported
 consumers or formats with a compatibility representation outside the native set require conversion
 for the whole model. Q4_0 and Q4_1 use this common conversion; they do not have a native GPU
 execution path. IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S have no compatibility representation and are
-rejected by the default frontend loader. Neither compilation route changes the model held by the caller.
+rejected by the default frontend loader. Compilation does not change the model held by the caller.
 
-### Historical internal loader experiments
-
-The following notes describe the earlier raw loader experiments, not the public frontend or
-the current GPU support matrix. The internal `preserve_*` fields are not public load options.
-
-The internal `GGUFLoadOptions` fields select raw formats independently and default
-to false; the existing `GGUFLoadOptions{true}` still selects only Q4_K. A preserved tensor
-uses the corresponding `gguf_*` element type and logical shape, with scales/minima inside
-the original bytes and no separate scale/zero-point tensors. Tensor/Constant ownership
-retains the file mapping. Each row must contain whole blocks; file bounds and checked
-element/byte counts apply before creating a view. Other formats retain their default path.
-
-Internal raw-loader tests also cover Q3_K, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.
-Preserving their blocks does not enable GPU execution or add new public load options.
+### Native GPU execution
 
 For the four native GPU formats, supported raw consumers are
 ordinary MatMul and embedding GetRows with nonempty static 2D weights. MatMul uses the
