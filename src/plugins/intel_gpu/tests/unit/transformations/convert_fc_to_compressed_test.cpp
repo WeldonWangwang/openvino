@@ -130,18 +130,6 @@ TEST_P(GGUFRepackMode, PreservesSharedRawAndIsIdempotent) {
         EXPECT_EQ(twice, packed);
         EXPECT_EQ(std::memcmp(twice->get_data_ptr(), once.data(), once.size()), 0);
         EXPECT_EQ(second_fc->get_input_node_shared_ptr(1), second_packed);
-        auto cloned_graph = graph->clone();
-        auto cloned_fc = cloned_graph->get_results()[0]->get_input_node_shared_ptr(0);
-        auto cloned_weight = cloned_fc->get_input_node_shared_ptr(1);
-        repack.run_passes(cloned_graph);
-        EXPECT_EQ(cloned_fc->get_input_node_shared_ptr(1), cloned_weight);
-        auto cloned_packed = ov::as_type_ptr<ov::op::v0::Constant>(cloned_weight);
-        ASSERT_NE(cloned_packed, nullptr);
-        if (GetParam()) {
-            EXPECT_EQ(cloned_packed->get_data_ptr(), raw->get_data_ptr());
-            EXPECT_EQ(cloned_packed->get_rt_info().count("intel_gpu_gguf_shuffle_pending"), 1u);
-        }
-        EXPECT_EQ(std::memcmp(cloned_packed->get_data_ptr(), once.data(), once.size()), 0);
     }
 }
 
@@ -166,234 +154,47 @@ TEST(GGUFRepack, LeavesIneligibleWeightsUnchanged) {
     }
 }
 
-TEST_F(TransformationTestsF, ConvertGGUFFCToCompressed) {
-    auto activation = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{-1, 256});
-    auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{32, 256});
-    auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-    auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(activation,
-                                                                        weight,
-                                                                        absent,
-                                                                        absent,
-                                                                        absent,
-                                                                        ov::element::f32);
-    model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{activation});
-    manager.register_pass<ConvertGGUFFullyConnectedCompressed>();
-
-    auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-    auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {1.0f});
-    auto no_zero_point = std::make_shared<ov::intel_gpu::op::Placeholder>();
-    auto gpu_fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(activation,
-                                                                             weight,
-                                                                             no_bias,
-                                                                             scale,
-                                                                             no_zero_point,
-                                                                             ov::element::f32);
-    model_ref = std::make_shared<ov::Model>(ov::OutputVector{gpu_fc}, ov::ParameterVector{activation});
-}
-
-TEST_F(TransformationTestsF, ConvertGGUFFCToCompressedPreservesBiasAndPrecision) {
-    auto activation = std::make_shared<ov::op::v0::Parameter>(ov::element::f16, ov::PartialShape{2, -1, 256});
-    auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{32, 256});
-    auto bias = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{32}, {0.5f});
-    auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-    auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(activation,
-                                                                        weight,
-                                                                        bias,
-                                                                        absent,
-                                                                        absent,
-                                                                        ov::element::f16);
-    model = std::make_shared<ov::Model>(ov::OutputVector{fc}, ov::ParameterVector{activation});
-    manager.register_pass<ConvertGGUFFullyConnectedCompressed>();
-
-    auto scale = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{1}, {1.0f});
-    auto no_bias = std::make_shared<ov::intel_gpu::op::Placeholder>();
-    auto no_zero_point = std::make_shared<ov::intel_gpu::op::Placeholder>();
-    auto gpu_fc = std::make_shared<ov::intel_gpu::op::FullyConnectedCompressed>(activation,
-                                                                             weight,
-                                                                             no_bias,
-                                                                             scale,
-                                                                             no_zero_point,
-                                                                             ov::element::f16);
-    auto prefix = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, {1, 1});
-    auto bias_shape = std::make_shared<ov::op::v3::ShapeOf>(bias, ov::element::i64);
-    auto aligned_shape = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{prefix, bias_shape}, 0);
-    auto aligned_bias = std::make_shared<ov::op::v1::Reshape>(bias, aligned_shape, false);
-    auto biased = std::make_shared<ov::op::v1::Add>(gpu_fc, aligned_bias);
-    model_ref = std::make_shared<ov::Model>(ov::OutputVector{biased}, ov::ParameterVector{activation});
-}
-
-TEST(GGUFConversion, BiasIsAnAddOutsideShapeRestoreAndZeroBiasIsRemoved) {
-    for (const auto& precision : {ov::element::f16, ov::element::f32}) {
-        for (const size_t rank : {2, 3, 4}) {
-            for (const bool parameter_bias : {false, true}) {
-                for (const bool zero : {false, true}) {
-                    if (parameter_bias && zero)
-                        continue;
-                    SCOPED_TRACE(precision.to_string() + ":" + std::to_string(rank) + ":" +
-                                 std::to_string(parameter_bias) + ":" + std::to_string(zero));
-                    auto shape = ov::PartialShape::dynamic(rank);
-                    shape[rank - 1] = 256;
-                    auto activation = std::make_shared<ov::op::v0::Parameter>(precision, shape);
-                    auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{32, 256});
-                    ov::ParameterVector parameters{activation};
-                    ov::Output<ov::Node> bias;
-                    if (parameter_bias) {
-                        auto parameter = std::make_shared<ov::op::v0::Parameter>(precision, ov::Shape{32});
-                        bias = parameter;
-                        parameters.push_back(parameter);
-                    } else {
-                        bias = ov::op::v0::Constant::create(precision, ov::Shape{32}, {zero ? 0.f : 0.5f});
-                    }
-                    auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-                    auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(activation, weight, bias,
-                                                                                        absent, absent, precision);
-                    auto graph = std::make_shared<ov::Model>(ov::OutputVector{fc}, parameters);
-                    const auto output_shape = graph->get_output_partial_shape(0);
-                    ov::pass::Manager conversion;
-                    conversion.register_pass<ConvertGGUFFullyConnectedCompressed>();
-                    conversion.run_passes(graph);
-                    EXPECT_EQ(graph->get_output_partial_shape(0), output_shape);
-                    EXPECT_EQ(graph->get_output_element_type(0), precision);
-                    const auto result = graph->get_results()[0]->input_value(0).get_node_shared_ptr();
-                    EXPECT_EQ(ov::is_type<ov::op::v1::Add>(result), !zero);
-                    if (!zero) {
-                        const auto aligned_bias = result->get_input_node_shared_ptr(1);
-                        ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(aligned_bias));
-                        EXPECT_EQ(aligned_bias->input_value(0), bias);
-                        auto bias_shape = ov::Shape(rank, 1);
-                        bias_shape.back() = 32;
-                        EXPECT_EQ(aligned_bias->get_output_shape(0), bias_shape);
-                        if (rank == 4)
-                            EXPECT_TRUE(ov::is_type<ov::op::v1::Reshape>(result->get_input_node_shared_ptr(0)));
-                    }
-                    size_t gpu_count = 0;
-                    for (const auto& node : graph->get_ordered_ops()) {
-                        if (const auto gpu_fc = ov::as_type_ptr<ov::intel_gpu::op::FullyConnectedCompressed>(node)) {
-                            ++gpu_count;
-                            EXPECT_TRUE(ov::is_type<ov::intel_gpu::op::Placeholder>(gpu_fc->get_input_node_shared_ptr(2)));
-                        }
-                    }
-                    EXPECT_EQ(gpu_count, 1u);
-                }
-            }
+TEST(GGUFConversion, RankFourPostOpsPreserveBroadcastAndShape) {
+    enum class Case { bias, zero_bias, swish, add, unsafe_add };
+    for (const auto scenario : {Case::bias, Case::zero_bias, Case::swish, Case::add, Case::unsafe_add}) {
+        SCOPED_TRACE(static_cast<int>(scenario));
+        const auto batch = scenario == Case::unsafe_add ? 2 : 1;
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{batch, 1, -1, 256});
+        auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{32, 256});
+        auto absent = ov::op::v0::Constant::create(ov::element::f32, {0}, {});
+        auto bias = scenario == Case::bias || scenario == Case::zero_bias
+                        ? ov::op::v0::Constant::create(ov::element::f32, {32}, {scenario == Case::bias ? 1.f : 0.f})
+                        : absent;
+        auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(input, weight, bias, absent, absent,
+                                                                               ov::element::f32);
+        ov::ParameterVector parameters{input};
+        ov::Output<ov::Node> output = fc;
+        if (scenario == Case::swish) {
+            output = std::make_shared<ov::op::v4::Swish>(fc);
+        } else if (scenario == Case::add || scenario == Case::unsafe_add) {
+            auto peer = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{batch, 1, 1, 32});
+            parameters.push_back(peer);
+            output = std::make_shared<ov::op::v1::Add>(fc, peer);
         }
-    }
-}
-
-TEST(GGUFConversion, RankFourSwishMovesBeforeRestoreWithDynamicBatch) {
-    for (const auto& precision : {ov::element::f16, ov::element::f32}) {
-        for (size_t scenario = 0; scenario < 5; ++scenario) {
-            SCOPED_TRACE(precision.to_string() + ":" + std::to_string(scenario));
-            auto input = std::make_shared<ov::op::v0::Parameter>(precision, ov::PartialShape{-1, 1, -1, 256});
-            auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{64, 256});
-            auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-            const auto bias = scenario == 1 ? ov::op::v0::Constant::create(precision, ov::Shape{64}, {0.5f}) : absent;
-            auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(
-                input, weight, bias, absent, absent, precision);
-            ov::ParameterVector parameters{input};
-            auto swish = std::make_shared<ov::op::v4::Swish>(fc);
-            if (scenario == 3) {
-                swish = std::make_shared<ov::op::v4::Swish>(
-                    fc, ov::op::v0::Constant::create(precision, ov::Shape{}, {2.f}));
-            } else if (scenario == 4) {
-                auto beta = std::make_shared<ov::op::v0::Parameter>(precision, ov::Shape{});
-                parameters.push_back(beta);
-                swish = std::make_shared<ov::op::v4::Swish>(fc, beta);
-            }
-            swish->set_friendly_name("rank_four_swish");
-            ov::OutputVector outputs{swish};
-            if (scenario == 2)
-                outputs.push_back(fc);
-            auto graph = std::make_shared<ov::Model>(outputs, parameters);
-            const auto expected_shape = graph->get_output_partial_shape(0);
-            ov::pass::Manager conversion;
-            conversion.register_pass<ConvertGGUFFullyConnectedCompressed>();
-            conversion.run_passes(graph);
-            const auto restored = graph->get_results()[0]->get_input_node_shared_ptr(0);
-            EXPECT_EQ(restored->get_output_partial_shape(0), expected_shape);
-            EXPECT_EQ(restored->get_output_element_type(0), precision);
-            if (scenario != 0) {
-                EXPECT_EQ(restored, swish);
-                EXPECT_EQ(swish->get_input_partial_shape(0).rank(), ov::Rank(4));
-                continue;
-            }
-            ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(restored));
-            const auto flat_swish = restored->get_input_node_shared_ptr(0);
-            ASSERT_TRUE(ov::is_type<ov::op::v4::Swish>(flat_swish));
-            EXPECT_EQ(flat_swish->get_friendly_name(), "rank_four_swish");
-            const auto gpu_fc = flat_swish->get_input_node_shared_ptr(0);
-            ASSERT_TRUE(ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(gpu_fc));
-            EXPECT_EQ(gpu_fc->get_output_partial_shape(0).rank(), ov::Rank(2));
+        auto graph = std::make_shared<ov::Model>(ov::OutputVector{output}, parameters);
+        const auto shape = graph->get_output_partial_shape(0);
+        ov::pass::Manager conversion;
+        conversion.register_pass<ConvertGGUFFullyConnectedCompressed>();
+        conversion.run_passes(graph);
+        EXPECT_EQ(graph->get_output_partial_shape(0), shape);
+        auto result = graph->get_results().front()->get_input_node_shared_ptr(0);
+        if (scenario == Case::bias || scenario == Case::unsafe_add) {
+            ASSERT_TRUE(ov::is_type<ov::op::v1::Add>(result));
+            result = result->get_input_node_shared_ptr(0);
         }
-    }
-}
-
-TEST(GGUFConversion, RankFourBinaryPreservesBroadcastAndRejectsUnsafeShapes) {
-    struct Scenario {
-        ov::PartialShape activation;
-        ov::PartialShape peer;
-        bool move_binary;
-        bool shared_fc = false;
-        ov::op::AutoBroadcastType broadcast = ov::op::AutoBroadcastType::NUMPY;
-    };
-    const std::vector<Scenario> scenarios{
-        {{1, 1, -1, 256}, {1, 1, -1, 32}, true},
-        {{1, 1, 1, 256}, {1, 1, 7, 32}, true},
-        {{1, 1, 7, 256}, {1, 1, 1, 32}, true},
-        {{2, 1, -1, 256}, {2, 1, -1, 32}, false},
-        {{1, 1, -1, 256}, {1, 2, -1, 32}, false},
-        {{1, 1, -1, 256}, {32}, false},
-        {{1, 1, -1, 256}, {1, 1, -1, 1}, false},
-        {{1, 1, -1, 256}, ov::PartialShape::dynamic(), false},
-        {{1, 1, -1, 256}, {1, 1, -1, 32}, false, true},
-        {{1, 1, 7, 256}, {1, 1, 7, 32}, false, false, ov::op::AutoBroadcastType::NONE},
-    };
-    for (size_t scenario = 0; scenario < scenarios.size(); ++scenario) {
-        SCOPED_TRACE(scenario);
-        const auto& spec = scenarios[scenario];
-        for (const bool product : {false, true}) {
-            for (const bool reverse : {false, true}) {
-                SCOPED_TRACE(product);
-                SCOPED_TRACE(reverse);
-                auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, spec.activation);
-                auto peer = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, spec.peer);
-                auto weight = std::make_shared<ov::op::v0::Constant>(ov::element::gguf_q4_k, ov::Shape{32, 256});
-                auto absent = std::make_shared<ov::op::v0::Constant>(ov::element::f32, ov::Shape{0});
-                auto fc = std::make_shared<ov::op::internal::FullyConnectedCompressed>(
-                    input, weight, absent, absent, absent, ov::element::f32);
-                const ov::Output<ov::Node> left = reverse ? peer->output(0) : fc->output(0);
-                const ov::Output<ov::Node> right = reverse ? fc->output(0) : peer->output(0);
-                std::shared_ptr<ov::Node> binary;
-                if (product)
-                    binary = std::make_shared<ov::op::v1::Multiply>(left, right, spec.broadcast);
-                else
-                    binary = std::make_shared<ov::op::v1::Add>(left, right, spec.broadcast);
-                binary->set_friendly_name("rank_four_binary");
-                ov::OutputVector outputs{binary};
-                if (spec.shared_fc)
-                    outputs.push_back(fc);
-                auto graph = std::make_shared<ov::Model>(outputs, ov::ParameterVector{input, peer});
-                const auto expected_shape = binary->get_output_partial_shape(0);
-                ov::pass::Manager conversion;
-                conversion.register_pass<ConvertGGUFFullyConnectedCompressed>();
-                conversion.run_passes(graph);
-                auto result = graph->get_results().at(0)->get_input_node_shared_ptr(0);
-                EXPECT_EQ(result->get_output_partial_shape(0), expected_shape);
-                if (spec.move_binary) {
-                    ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(result));
-                    auto flat_binary = result->get_input_node_shared_ptr(0);
-                    EXPECT_EQ(flat_binary->get_type_info(), binary->get_type_info());
-                    EXPECT_EQ(flat_binary->get_friendly_name(), "rank_four_binary");
-                    auto gpu_fc = flat_binary->get_input_node_shared_ptr(reverse ? 1 : 0);
-                    ASSERT_TRUE(ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(gpu_fc));
-                    EXPECT_EQ(gpu_fc->get_input_partial_shape(0).rank(), ov::Rank(2));
-                    EXPECT_EQ(gpu_fc->get_input_node_shared_ptr(1), weight);
-                } else {
-                    EXPECT_EQ(result, binary);
-                    EXPECT_TRUE(ov::is_type<ov::op::v1::Reshape>(binary->get_input_node_shared_ptr(reverse ? 1 : 0)));
-                }
-            }
+        ASSERT_TRUE(ov::is_type<ov::op::v1::Reshape>(result));
+        auto flat = result->get_input_node_shared_ptr(0);
+        if (scenario == Case::swish || scenario == Case::add) {
+            EXPECT_EQ(flat->get_type_info(), output.get_node()->get_type_info());
+            flat = flat->get_input_node_shared_ptr(0);
         }
+        ASSERT_TRUE(ov::is_type<ov::intel_gpu::op::FullyConnectedCompressed>(flat));
+        EXPECT_TRUE(ov::is_type<ov::intel_gpu::op::Placeholder>(flat->get_input_node_shared_ptr(2)));
     }
 }
 

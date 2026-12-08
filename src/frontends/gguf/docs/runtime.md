@@ -296,32 +296,10 @@ No compatibility with blobs exported before this state was serialized is asserte
 File regressions export and import eleven raw FC formats through a fresh Core after external IR
 read-back, checking dynamic rows, new input buffers, original numerical limits and executed stages.
 
-The raw Q8_0 cache regression checks static and dynamic graphs, including a cache miss after
-changing the weight payload tail, then a hit on repeat with a fresh Core in the same process.
-The SG Q8_0 cache regression checks cold and warm runs for fusion and stateful variants at dynamic
-M1/33, verifying actual fused operations and execution stages, independent request outputs, and
-that the compiled model reports the requested one or two streams.
-
-The stateless SG graphs also exercise cancel calls followed by wait, restart of the same request
-with different activation data in new buffers, dynamic shape changes, and request destruction and
-recreation. Both requests' outputs retain independent analytical checks. Cold and warm cache
-runs record cancelled and normally completed outcomes separately: the tested GPU
-completed every submitted task, so this validates recovery after a cancel call, not device-task
-interruption or the Cancelled-exception branch.
-
-The stateful SG variant adds a fixed-size feedback state to the FC input and updates it
-with the mean activation over dynamic rows. Cold and warm cache runs check two
-independent request histories, resetting one request without resetting the other, resetting an
-individual VariableState, and recreating a request with fresh initial state. Both FC outputs and
-state tensors use independent analytical references. The stateful variant does not cancel requests;
-it does not establish cancellation rollback
-or complete-model KV/recurrent-state semantics.
-
-The SG tests use distinct cache directories for the two stream configurations. This establishes
-isolation under the tested two-stream configuration, not physical hardware overlap, blob interchange between
-stream configurations, other formats or complete-model multi-request support. Arbitrary fused
-signatures, cross-device execution, cross-version compatibility,
-weightless/encrypted caching and complete checkpoints remain separate acceptance work.
+The raw Q8_0 regression checks how many copies of each weight are exported and compares
+inference outputs after import. Changing the payload tail must cause a cache miss and change
+the affected output channel; recompiling the same graph with a fresh Core must hit the cache.
+This test does not cover cancellation or state isolation between requests.
 
 The existing raw-file FC/Gather test separately covers Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and Q4_1
 with explicit one/two-stream configurations and F32/F16 inference settings. The two-stream

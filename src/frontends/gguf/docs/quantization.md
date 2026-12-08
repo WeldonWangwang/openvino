@@ -220,13 +220,9 @@ exactly zero Constants need no Add. Constant channel-wise Adds must not be folde
 the GGUF primitive's unread bias slot. They can execute as supported eltwise post-ops
 or remain separate, with the existing shape and implementation guards unchanged.
 This does not add native bias support to private GPU FC primitives or guarantee
-bias fusion. F16/F32 GPU regressions cover nonuniform constant/parameter
-bias, constant Add, static/dynamic shapes and same-shape fresh input buffers. Rank-4
-bias execution is also checked with leading batch dimensions of 1 and 2, both alone
-and before Add/Multiply followed by ReLU. The reference preserves the FC, bias and
-post-op rounding order. Flattened FC row counts determine execution thresholds,
-not an individual rank-4 dimension. These checks do not establish every bias shape;
-a full-model pass alone does not prove that the model exercises nonzero bias.
+bias fusion. The rank-4 transformation test checks that a nonzero constant bias stays
+outside the output reshape and that a zero bias adds no operation. These graph checks
+do not establish numerical accuracy for every bias shape or fused kernel.
 
 ## Floating-point formats
 

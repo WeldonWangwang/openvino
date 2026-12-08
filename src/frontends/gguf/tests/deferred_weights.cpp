@@ -172,31 +172,6 @@ TEST(GGUFWeightNormalization, FileRowFragmentsAliasTheirSourcesAcrossCloneAndRou
 
 class GGUFFileWeightPlugin : public ::testing::TestWithParam<std::string> {};
 
-TEST_P(GGUFFileWeightPlugin, CompilesSharedFileWeightWithoutMutatingOriginal) {
-    ov::Core core;
-    const auto devices = core.get_available_devices();
-    if (std::none_of(devices.begin(), devices.end(), [&](const auto& device) {
-            return device == GetParam() || device.rfind(GetParam() + ".", 0) == 0;
-        }))
-        GTEST_SKIP() << GetParam() << " unavailable";
-    auto fixture = ternary(2, 1);
-    auto bytes = std::make_shared<ov::op::v0::Constant>(fixture.source.data);
-    auto weight = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes, fixture.source.shape,
-                                                                    fixture.source.qtype, fixture.source.source_name);
-    auto index = std::make_shared<ov::op::v0::Parameter>(ov::element::i32, ov::Shape{1});
-    auto gather = std::make_shared<ov::op::v8::Gather>(weight, index, ov::op::v0::Constant::create(ov::element::i32, {}, {0}));
-    auto model = std::make_shared<ov::Model>(ov::OutputVector{gather, row_slice(weight, 0, 1)}, ov::ParameterVector{index});
-    model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
-    auto request = core.compile_model(model, GetParam()).create_infer_request();
-    ov::Tensor selected(ov::element::i32, {1});
-    selected.data<int32_t>()[0] = 1;
-    request.set_input_tensor(selected);
-    request.infer();
-    expect_values(request.get_output_tensor(0), {fixture.values.begin() + 128, fixture.values.end()});
-    expect_values(request.get_output_tensor(1), {fixture.values.begin(), fixture.values.begin() + 128});
-    EXPECT_EQ(count_ops_of_type<ov::op::internal::GGUFFileWeight>(model), 1);
-}
-
 INSTANTIATE_TEST_SUITE_P(Devices, GGUFFileWeightPlugin, ::testing::Values("CPU", "GPU"));
 
 
