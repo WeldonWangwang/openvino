@@ -144,85 +144,16 @@ horizontal fusion without changing plugins; all-ternary projection groups remain
 
 ## File loading and device selection
 
-`frontend.convert(frontend.load(path))` preserves quantized disk blocks in a `GGUFFileWeight`
-with a byte Constant, logical shape and source name. Ordinary floating-point weights remain
-ordinary tensors. No per-load precision or device switch is required. In GenAI,
-`GGUF_READER="FRONTEND"` selects this frontend; `GGUF_READER="LEGACY"` selects the separate reader.
+`frontend.convert(frontend.load(path))` preserves supported quantized weights as `GGUFFileWeight`
+nodes containing the original block bytes. This is the default for file inputs regardless of model
+family; floating-point weights remain ordinary tensors. In GenAI, `GGUF_READER="FRONTEND"` selects
+this frontend and `GGUF_READER="LEGACY"` selects the separate reader.
 
-CPU and NPU convert the weights on a private model copy. Intel GPU keeps native blocks only
-on a supported OpenCL device when every weight use is eligible. The native weight types are
-Q4_K, Q5_K, Q6_K and Q8_0. A full column permutation on a matrix input can be represented by
-the inverse permutation on the activation. Partial or repeated column selections, unsupported
-consumers or formats with a compatibility representation outside the native set require conversion
-for the whole model. Q4_0 and Q4_1 use this common conversion; they do not have a native GPU
-execution path. IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S have no compatibility representation and are
-rejected by the default frontend loader. Compilation does not change the model held by the caller.
-
-### Native GPU execution
-
-For the four native GPU formats, supported raw consumers are
-ordinary MatMul and embedding GetRows with nonempty static 2D weights. MatMul uses the
-existing internal `FullyConnectedCompressed`; frontend
-activation/output semantics remain F32, while device precision conversion can select F16.
-GPU lowering flattens rank-4 activations and restores their dynamic leading dimensions.
-Embedding GetRows uses `GatherCompressed`; the source GPU kernel decodes selected rows
-to F16, followed by an explicit conversion to the frontend's F32 output. This does not
-recover precision lost in the F16 decode. Special view/transpose MatMul, special GetRows
-cases and other raw consumers are rejected. MoE is not enabled by this dense path.
-
-Whole-row weight splitting preserves block bytes. Column permutations must also move
-whole quantization blocks; otherwise existing non-permuted execution is retained.
-SG shuffle is lossless repacking. For prefill, eligible shuffled FC nodes use OpenCL
-GEMM; other nodes can use F16 transcode plus oneDNN where available. The default prefill
-threshold is 1 flattened activation row. Model accuracy requires independent validation.
-
-One activation row uses GEMV; above one row, eligible FC nodes try prefill.
-On Xe3 or newer, eligible OCL GEMM uses the 32-by-32 small-M tile for rows
-2-64 and larger tiles from 65. Format, fusion, shuffle and architecture
-eligibility checks still apply. The row count is the product of FC activation
-dimensions except the final input-channel dimension, not necessarily one
-request's token count. Performance-optimal boundaries require device, shape and
-whole-model measurements; the implementation limits alone do not establish them.
-
-Public IR export through `ov::serialize`, `ov::save_model`, or `ov::pass::Serialize`
-preserves raw GGUF block weights and the internal `FullyConnectedCompressed` and
-`GatherCompressed` operations, including control-flow bodies. The IR reader restores
-these operations and block-aware Constant payloads without CPU-side dequantization.
-This is an experimental extended IR representation requiring a matching runtime,
-frontend and GPU build, not a cross-version public opset compatibility guarantee.
-Unchanged raw Constants with external-source metadata reference the original GGUF
-file; keep that file beside the exported XML/BIN. Constants without that metadata
-store their raw payload in BIN. See [serialization](runtime.md#internal-operations-and-serialization)
-for source validation, relocation constraints and explicit BIN materialization.
-Direct GGUF compilation and inference remain supported. Private compiled-model
-export/import and cache serialization retain their separate implementation-specific
-format and do not establish cross-version compatibility either.
-
-For rank-4 raw FC outputs with singleton leading dimensions, GPU lowering can move a
-same-rank, same-channel NumPy Add/Multiply before the output shape restore, preserving
-row broadcasting. Actual fusion remains subject to implementation and runtime shape
-checks; static OCL may execute the binary operation separately. The file-based regression
-checks sum/prod followed by ReLU, not that every post-op is fused or every shape is supported.
-
-A single-input Swish with default beta can also move before the rank-4 output
-shape restore when the FC has no effective bias and no other consumers. Unlike
-binary broadcasting, this elementwise operation does not require singleton
-leading dimensions, so a dynamic batch is allowed. The original output shape
-is retained. This exposes the existing FC post-op implementation without changing
-modeling or guaranteeing a performance gain; actual fusion and numerical acceptance
-must still be checked for the selected runtime path.
-
-The GGUF kernels do not consume the FC primitive's bias input. GPU lowering represents a
-nonempty, nonzero public `FullyConnectedCompressed` bias as an Add after the FC output
-shape is restored. Leading singleton dimensions align the bias for late-introduced
-NumPy broadcasting; parameter bias remains a runtime input. Empty optional inputs and
-exactly zero Constants need no Add. Constant channel-wise Adds must not be folded into
-the GGUF primitive's unread bias slot. They can execute as supported eltwise post-ops
-or remain separate, with the existing shape and implementation guards unchanged.
-This does not add native bias support to private GPU FC primitives or guarantee
-bias fusion. The rank-4 transformation test checks that a nonzero constant bias stays
-outside the output reshape and that a zero bias adds no operation. These graph checks
-do not establish numerical accuracy for every bias shape or fused kernel.
+CPU and NPU convert these nodes to compatibility graphs on a private copy. Intel GPU uses native
+Q4_K, Q5_K, Q6_K and Q8_0 blocks on eligible OpenCL devices for dense MatMul and embedding GetRows.
+An unsupported use or format (including Q4_0 or Q4_1) makes the whole model use compatibility
+conversion. IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S lack that representation and the default file loader
+rejects them. See [IR serialization](runtime.md#internal-operations-and-serialization) for export options.
 
 ## Floating-point formats
 

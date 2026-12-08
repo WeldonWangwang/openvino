@@ -210,117 +210,25 @@ These core `ov::op::internal` operations can remain in the converted model:
 | `GatedDeltaNet` | `GATED_DELTA_NET`, scalar gate | `Loop` reference path for per-key gating or `force_ref`; not available with `split_outputs` |
 | `GatherMatmul` | `MUL_MAT_ID`, eligible constant expert weights | Generic Gather/MatMul for other weights |
 | `FullyConnectedCompressed` | Experimental raw GGUF matrix weights | Default decomposed weight path |
-| `GatherCompressed` | Experimental raw GGUF embedding weights in the six supported formats | Default decomposed weight path |
+| `GatherCompressed` | Experimental raw GGUF embedding weights | Default decomposed weight path |
 
 See [`ssm_scan.cpp`](../src/op/ssm_scan.cpp), [`gated_delta_net.cpp`](../src/op/gated_delta_net.cpp)
 and [`mul_mat_id.cpp`](../src/op/mul_mat_id.cpp) for exact selection conditions.
 
-Internal operations are outside the public IR opsets. Public `ov::serialize`, `ov::save_model` and
-`ov::pass::Serialize` permit raw GGUF Constants and internal compressed operations, including in
-control-flow bodies. Use a matching runtime/frontend/plugin build; this extended representation
-does not establish cross-version public opset compatibility. Saving other internal operations can
-still produce a file the IR frontend cannot read back, so test the save/read round trip.
-The IR reader explicitly restores
-`FullyConnectedCompressed` and `GatherCompressed` from `ie_internal_opset`, including their raw GGUF
-Constants, using block-aware byte counts. Without external-reference metadata, ordinary XML and BIN retain the raw payload; this does not
-automatically create external GGUF references or preserve the original file mapping. File regressions
-check payload identity, shared weights and GPU results after the original mapping is released.
+Internal operations are outside the public IR opsets. A matching build can reload raw GGUF
+Constants, `FullyConnectedCompressed` and `GatherCompressed`; `GatedDeltaNet` does not require
+`core.add_extension()`. Test the save/read round trip for other internal operations. Compiled-model
+export, import and caching are separate, plugin-specific formats without a cross-version guarantee.
 
-The IR reader also restores `GatedDeltaNet` with its `extension` version directly. A caller
-does not need `core.add_extension()` for this operation before `core.read_model()`. Explicitly
-registered operation extensions still take precedence over the built-in restoration. Other
-internal operations do not automatically gain IR support from this path.
+By default, raw Constant bytes are stored in the BIN. An unchanged Constant with external-source
+metadata instead references the original GGUF by filename, offset and size. To load that IR, keep
+the source GGUF beside the BIN and read the XML/BIN pair from disk, not from an in-memory XML string.
+New references include an FNV-1a checksum to detect accidental changes, not to authenticate the file.
+Legacy references without a checksum do not verify content.
 
-Explicit external references are supported for unchanged raw Constants carrying all three internal
-`gguf_ext_source`, `gguf_ext_offset` and `gguf_ext_size` metadata fields. The serializer writes the bare
-source filename, byte offset and exact block-aware payload size into the Const data attributes instead
-of copying that payload to BIN. New exports also write `checksum="fnv1a64:<unsigned decimal>"`,
-computed over the referenced Constant bytes using FNV-1a-64. Load the paired XML/BIN through the model-file entrance: the reader
-resolves the source relative to the weights-file directory and checks the filename,
-type/shape/size and overflow-safe file range, without inspecting the source container's magic.
-When a checksum is present, the reader verifies the
-actual buffer passed to the Constant and rejects mismatched, malformed or unsupported checksums.
-In-memory XML has no such directory and is rejected.
-The current entrance also requires the accompanying BIN path; external-only XML without BIN is not
-covered. The target FileWeightsProvider shares providers/regions within a read and returns owned,
-copy-backed buffers with existing descriptors, not mx's zero-copy mmap. Its no-mmap guard is unchanged.
-Loaded payloads remain snapshots if the source is subsequently replaced; a fresh read of a
-checksummed reference rejects changed payloads. Legacy XML without a checksum remains readable
-without content verification. FNV-1a-64 detects accidental replacement or corruption; it is not a
-cryptographic integrity or authenticity guarantee and does not provide symlink confinement.
-
-Reading an external reference restores its three metadata fields and an internal resolved
-`gguf_ext_source_path`. Before another external export, the serializer checks that resolved file's
-identity, range and complete payload against the loaded Constant snapshot. Missing, truncated
-or changed sources raise an error instead of silently exporting a stale reference. Explicitly remove
-all four fields to materialize the snapshot into an ordinary BIN. Manually supplied three-field
-metadata without a resolved path remains caller-explicit and does not receive this snapshot check.
-File regressions cover successive same-directory exports/read-backs, load-time checksum rejection,
-legacy references without checksums, stale-source rejection and
-explicit BIN materialization. This does not guarantee relocation to another directory or atomic
-integrity if a source changes after validation; snapshot comparison also reads the complete payload.
-
-The native file loader records source information for explicitly preserved raw GGUF tensors. The
-shared weight converter automatically annotates a Constant only while its original Tensor pointer,
-type, shape and complete byte size still match. Unchanged tied aliases retain the source; copied
-or row-sliced allocations do not inherit it. Compatibility unpack/requantization and supplied
-decoders without parser source records remain unchanged. SG repacking clears all four source
-fields on its new Constant while leaving the original raw Constant intact. These checks are not a
-general provenance guarantee for arbitrary transforms or mutable aliases.
-
-Source paths use UTF-8 metadata and native filesystem paths, including external IR read-back.
-Shards with the same bare filename disable automatic references for those sources, so they can
-still be saved into ordinary BIN without ambiguous sibling references. Otherwise place the source
-GGUF files beside the exported BIN before loading it; arbitrary destination relocation is not
-automatically resolved. File regressions cover automatic sources in eleven raw formats, shared
-aliases, copied/sliced payloads, and a Unicode Q4_K source through external IR read-back/re-export.
-
-During one GPU graph build, descriptor-backed
-raw GGUF Constants can reuse a previously uploaded primitive despite different CPU pointers. The
-source index includes descriptor identity/offset, byte size, shape, type and batch interpretation;
-candidate payloads must match byte-for-byte, so source-ID collisions or changed snapshots cannot
-merge different data. Only full uploads enter this index; SG-marked Constants and builds using a
-cross-device weight-sharing context bypass it. Existing pointer caching and shared-buffer ownership
-remain in place. This is not a cache across compiled models or processes. Broader transformation
-provenance and complete-model external IR remain separate acceptance work. Other internal
-operations in the table do not gain IR support from this path. Compiled-model export, import and
-caching are plugin-specific; test them on the target device. In-process conversion needs no IR.
-
-For newly compiled GPU GGUF models, eligible OCL weights are shuffled and the oneDNN prefill
-fallback uses FP16 weight transcode without activation DQ. GPU GGUF implementations serialize
-their execution-selection state with the compiled kernels, including OCL shuffle flags, prefill
-threshold and F16/DQ selection. Import restores the saved state; temporary transcode and
-activation scratch buffers remain lazily allocated.
-No compatibility with blobs exported before this state was serialized is asserted.
-
-File regressions export and import eleven raw FC formats through a fresh Core after external IR
-read-back, checking dynamic rows, new input buffers, original numerical limits and executed stages.
-
-The raw Q8_0 regression checks how many copies of each weight are exported and compares
-inference outputs after import. Changing the payload tail must cause a cache miss and change
-the affected output channel; recompiling the same graph with a fresh Core must hit the cache.
-This test does not cover cancellation or state isolation between requests.
-
-The existing raw-file FC/Gather test separately covers Q4_K, Q5_K, Q6_K, Q8_0, Q4_0 and Q4_1
-with explicit one/two-stream configurations and F32/F16 inference settings. The two-stream
-plain graphs submit two asynchronous requests with distinct activations and Gather indices,
-checking both against the existing independent ggml references through dynamic row changes and
-new buffers. Full compiled-model export/import also checks the returned stream configuration
-and repeats the numerical checks. All requests finish before querying the shared runtime model;
-its stage records are completed-batch snapshots, not per-stream execution timelines. This is
-stateless file-level coverage, not six-format state isolation, cross-process warm-cache reuse,
-physical overlap or full-checkpoint acceptance.
-
-The deterministic model-hash serializer includes external GGUF Constant contents through the existing
-ConstantWriter. Ordinary external IR serialization still stores references rather than copying these
-weights into BIN. This prevents stale compiled-cache reuse when the source path, offset, size and
-shape stay unchanged but the payload changes. It does not establish full-checkpoint cache support,
-cross-version or weightless/encrypted compatibility.
-
-Real-checkpoint GPU accuracy coverage is limited to one request and one stream against the CPU
-logits reference. It does not validate complete-checkpoint IR/cache replay or isolation between
-requests, including serial interleaving. Small-graph multi-stream tests do not establish that
-isolation, and separate compiled models are not a validated workaround.
+Re-exporting a loaded external reference fails if the source is missing or no longer matches the
+snapshot. To write the snapshot into a self-contained BIN instead, remove `gguf_ext_source`,
+`gguf_ext_offset`, `gguf_ext_size` and `gguf_ext_source_path` from the Constant before export.
 
 A new internal-op path should keep a public-op reference path where practical, test both against
 the same oracle and update the table above. Frontend placeholders need a normalization lowering.

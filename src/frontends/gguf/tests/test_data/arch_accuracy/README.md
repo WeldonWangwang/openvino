@@ -145,11 +145,6 @@ Use `OV_GGUF_Q4_K_ZP_F16=1` for Q4_K accuracy comparisons. The replay requests F
 on CPU by default, or F16 inference with `OV_GGUF_ACCURACY_DEVICE=GPU`. The XML report records
 the device and requested inference precision.
 
-File loading preserves quantized blocks; the device chooses the execution representation on its
-private copy of the model. XML properties record raw Constant
-bytes, consumer counts, and executed GGUF FC/Gather implementations by weight type.
-These implementation counts do not distinguish native decode from transcode prefill;
-stage-level dispatch is covered separately by the GPU unit tests.
 
 The `qwen35-mtp.npz` fixture contains a hybrid target plus one full-attention NextN
 block with a distinct draft head. `mtp_oracle.cpp` runs the same three cached token
