@@ -11,7 +11,12 @@
 #include "common/utils.hpp"
 #include "intel_npu/config/options.hpp"
 #include "intel_npu/npu_private_properties.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/matmul.hpp"
+#include "openvino/op/parameter.hpp"
 #include "shared_test_classes/base/ov_behavior_test_utils.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
+#include "transformations/utils/gguf_quants.hpp"
 
 namespace {
 
@@ -53,6 +58,41 @@ TEST_P(TestPluginCompilerCompilationNPU, compileWithDefaultCompilerConfig) {
         OV_ASSERT_NO_THROW(compiledModel = core->compile_model(model, target_device, configuration));
         std::stringstream modelStream;
         OV_ASSERT_NO_THROW(compiledModel.export_model(modelStream));
+    }
+}
+
+TEST_P(TestPluginCompilerCompilationNPU, compileAndQueryGGUFFileWeights) {
+    SKIP_IF_CURRENT_TEST_IS_DISABLED() {
+        constexpr size_t channels = 32;
+        constexpr size_t width = 256;
+        constexpr size_t block_bytes = 144;
+        const ov::float16 scale(1.f);
+        std::vector<uint8_t> packed(channels * block_bytes, 0x11);
+        for (size_t offset = 0; offset < packed.size(); offset += block_bytes) {
+            std::memcpy(packed.data() + offset, &scale, sizeof(scale));
+            std::memset(packed.data() + offset + sizeof(scale), 0, sizeof(scale));
+        }
+        auto bytes = ov::op::v0::Constant::create(ov::element::u8, {packed.size()}, packed);
+        auto weights = std::make_shared<ov::op::internal::GGUFFileWeight>(bytes,
+                                                                       ov::Shape{channels, width},
+                                                                       ov::frontend::gguf::GGUF_TYPE_Q4_K,
+                                                                       "projection.weight");
+        auto input = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, width});
+        auto projection = std::make_shared<ov::op::v0::MatMul>(input, weights, false, true);
+        projection->set_friendly_name("projection");
+        auto model = std::make_shared<ov::Model>(ov::OutputVector{projection}, ov::ParameterVector{input});
+        model->set_rt_info(std::string("GGUF"), "gguf_file", "source");
+
+        ov::SupportedOpsMap supportedOps;
+        OV_ASSERT_NO_THROW(supportedOps = core->query_model(model, target_device, configuration));
+        EXPECT_EQ(supportedOps.count(projection->get_friendly_name()), 1u);
+        EXPECT_EQ(projection->get_input_node_shared_ptr(1), weights);
+
+        ov::CompiledModel compiledModel;
+        OV_ASSERT_NO_THROW(compiledModel = core->compile_model(model, target_device, configuration));
+        EXPECT_EQ(compiledModel.output().get_shape(), (ov::Shape{1, channels}));
+        EXPECT_EQ(model->get_results().front()->get_input_node_shared_ptr(0), projection);
+        EXPECT_EQ(projection->get_input_node_shared_ptr(1), weights);
     }
 }
 

@@ -72,6 +72,9 @@ public:
 private:
     void update_global_properties(const ov::AnyMap& properties) const;
 
+    std::shared_ptr<ov::ICompiledModel> compile_model_impl(const std::shared_ptr<const ov::Model>& model,
+                                                           const ov::AnyMap& properties) const;
+
     std::shared_ptr<ov::ICompiledModel> import_model(BlobSource& blobSource, ov::AnyMap& properties) const;
 
     /**

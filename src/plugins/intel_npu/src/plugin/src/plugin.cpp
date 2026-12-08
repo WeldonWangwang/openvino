@@ -29,6 +29,7 @@
 #include "plugin_property_manager.hpp"
 #include "remote_context.hpp"
 #include "transformations.hpp"
+#include "transformations/common_optimizations/convert_gguf_weights.hpp"
 
 namespace {
 using namespace intel_npu;
@@ -38,6 +39,14 @@ constexpr std::string_view NO_BACKEND_MESSAGE = "No backend registered during mo
 constexpr std::string_view NPUW_MODEL_IMPORTED_MESSAGE = "Finished importing the NPUW compiled model";
 constexpr std::string_view FAILED_IMPORT_MODEL_PREFACE = "Could not import the model:";
 constexpr std::string_view IMPORT_MODEL_UNEXPECTED_FAILURE_MESSAGE = "Unexpected exception while importing the model";
+
+std::shared_ptr<ov::Model> clone_with_compatible_gguf_weights(const std::shared_ptr<const ov::Model>& model) {
+    auto cloned_model = model->clone();
+    if (ov::pass::is_gguf_file_model(*cloned_model)) {
+        ov::pass::ConvertGGUFFileWeights().run_on_model(cloned_model);
+    }
+    return cloned_model;
+}
 
 /**
  * @brief Just checks if there is any "WeightlessCacheAttribute" present in the model. In the negative case, an error is
@@ -267,7 +276,14 @@ std::shared_ptr<ov::ICompiledModel> Plugin::compile_model(const std::shared_ptr<
                                                           const ov::AnyMap& properties) const {
     OV_ITT_SCOPED_TASK(itt::domains::NPUPlugin, "Plugin::compile_model");
     update_global_properties(properties);
+    if (ov::pass::is_gguf_file_model(*model)) {
+        return compile_model_impl(clone_with_compatible_gguf_weights(model), properties);
+    }
+    return compile_model_impl(model, properties);
+}
 
+std::shared_ptr<ov::ICompiledModel> Plugin::compile_model_impl(const std::shared_ptr<const ov::Model>& model,
+                                                               const ov::AnyMap& properties) const {
     // Before going any further: if
     // ... 1 - NPUW mode is activated
     // ... 2 - this request is NOT coming from NPUW,
@@ -690,7 +706,7 @@ ov::SupportedOpsMap Plugin::query_model(const std::shared_ptr<const ov::Model>& 
 
     ov::SupportedOpsMap supportedOpsMap;
     try {
-        supportedOpsMap = compiler->query(model->clone(), localConfig);
+        supportedOpsMap = compiler->query(clone_with_compatible_gguf_weights(model), localConfig);
     } catch (const std::runtime_error& e) {
         OPENVINO_THROW(e.what());
     } catch (...) {
