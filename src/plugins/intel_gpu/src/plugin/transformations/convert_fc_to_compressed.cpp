@@ -500,13 +500,28 @@ ConvertGGUFFullyConnectedCompressed::ConvertGGUFFullyConnectedCompressed() {
         if (rank.is_static() && rank.get_length() > 3) {
             const auto weight_shape = weight.get_shape();
             OPENVINO_ASSERT(weight_shape.size() == 2, "GGUF FC requires a 2D weight");
-            auto shape = std::make_shared<ov::op::v3::ShapeOf>(activation, ov::element::i64);
-            auto scalar = [](int64_t value) {
-                return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {value});
-            };
-            auto prefix = std::make_shared<ov::op::v8::Slice>(shape, scalar(0), scalar(rank.get_length() - 1), scalar(1));
-            restore_shape = std::make_shared<ov::op::v0::Concat>(
-                ov::OutputVector{prefix, scalar(static_cast<int64_t>(weight_shape[0]))}, 0);
+            const auto& activation_shape = activation.get_partial_shape();
+            std::vector<int64_t> restored_dims;
+            restored_dims.reserve(activation_shape.size());
+            for (auto dim = activation_shape.begin(); dim != activation_shape.end() - 1; ++dim) {
+                restored_dims.push_back(dim->is_static() ? dim->get_length() : -1);
+            }
+            restored_dims.push_back(static_cast<int64_t>(weight_shape[0]));
+            const auto inferred_dims = std::count(restored_dims.begin(), restored_dims.end(), -1);
+            if (inferred_dims == 0 ||
+                (inferred_dims == 1 && std::find(restored_dims.begin(), restored_dims.end(), 0) == restored_dims.end())) {
+                restore_shape = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{restored_dims.size()}, restored_dims);
+            } else {
+                const auto shape = std::make_shared<ov::op::v3::ShapeOf>(activation, ov::element::i64);
+                const auto scalar = [](int64_t value) {
+                    return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {value});
+                };
+                const auto prefix =
+                    std::make_shared<ov::op::v8::Slice>(shape, scalar(0), scalar(rank.get_length() - 1), scalar(1));
+                restore_shape = std::make_shared<ov::op::v0::Concat>(
+                    ov::OutputVector{prefix, scalar(static_cast<int64_t>(weight_shape[0]))}, 0);
+                ov::copy_runtime_info(fc, {shape, prefix});
+            }
             const std::vector<int64_t> flat_dims{-1, static_cast<int64_t>(weight_shape[1])};
             std::shared_ptr<ov::op::v1::Reshape> flat;
             for (const auto& target : activation.get_target_inputs()) {
@@ -526,7 +541,7 @@ ConvertGGUFFullyConnectedCompressed::ConvertGGUFFullyConnectedCompressed() {
                 ov::copy_runtime_info(fc, flat);
             }
             activation = flat;
-            ov::copy_runtime_info(fc, {shape, prefix, restore_shape});
+            ov::copy_runtime_info(fc, restore_shape);
         }
         ov::Output<ov::Node> bias = fc->input_value(2);
         bool has_bias = !is_empty_optional(bias) && !ov::is_type<ov::intel_gpu::op::Placeholder>(bias.get_node_shared_ptr());
