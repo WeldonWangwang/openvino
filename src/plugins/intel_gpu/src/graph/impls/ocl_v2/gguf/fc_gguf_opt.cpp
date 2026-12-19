@@ -632,6 +632,12 @@ size_t gguf_ocl_gemm_align(const RuntimeParams& params) {
     return GGUF_GEMV_SG_SIZE * static_cast<size_t>(cfg.row_groups * cfg.row_blocks);
 }
 
+bool gguf_ocl_gemm_uses_tail(size_t rows, const OclGemmConfig& cfg) {
+    const size_t token_tile = GGUF_TOKENS_PER_TILE * cfg.token_groups * cfg.token_local / cfg.row_blocks;
+    const size_t tail_rows = rows % token_tile;
+    return rows > token_tile && rows <= 1024 && tail_rows > 0 && tail_rows <= 32;
+}
+
 // =================================================================================================
 // OCL GEMM generator: one entry per GGUF format. All formats share fc_gguf_gemm_opt.cl (per-format tile codec,
 // selected by a GG_FMT_* define) and the pipeline template in fc_gguf_gemm_body.cl.
@@ -963,15 +969,23 @@ public:
         // are only needed by the oneDNN fallback).
         const int fmt_idx = gguf_gemm_fmt_index(wet);
         m_prefill_kernel = gguf_select_prefill_kernel(params, shuffle_applicable, fmt_idx >= 0);
+        const bool dynamic = params.is_dynamic();
+        const size_t static_rows = dynamic ? 0 : derive_bm(params.get_input_layout(0).get_shape());
+        if (!dynamic && static_rows <= m_prefill_threshold) {
+            return;
+        }
         switch (m_prefill_kernel) {
         case PrefillKernel::ocl: {
             const auto arch = gguf_ocl_gemm_arch(params.get_device_info());
             add_stage(gemm_stages[static_cast<size_t>(fmt_idx)], params);
-            if (m_prefill_threshold < m_small_m_threshold && arch >= gpu_arch::xe3) {
+            const bool register_small_m = m_prefill_threshold < m_small_m_threshold && arch >= gpu_arch::xe3 &&
+                                          (dynamic || static_rows <= m_small_m_threshold);
+            if (register_small_m) {
                 add_stage(small_m_gemm_stages[static_cast<size_t>(fmt_idx)], params);
             }
             if (arch == gpu_arch::xe3 &&
-                (wet == data_types::gguf_q4_k || wet == data_types::gguf_q6_k)) {
+                (wet == data_types::gguf_q4_k || wet == data_types::gguf_q6_k) &&
+                (dynamic || (!register_small_m && gguf_ocl_gemm_uses_tail(static_rows, pick_ocl_gemm_config(params))))) {
                 add_stage(tail_gemm_stages[static_cast<size_t>(fmt_idx)], params);
             }
             break;
@@ -1245,12 +1259,7 @@ private:
     }
 
     bool use_ocl_tail(const RuntimeParams& params, size_t rows, size_t fmt) const {
-        if (!has_stage(tail_gemm_stages[fmt]))
-            return false;
-        const auto cfg = pick_ocl_gemm_config(params);
-        const size_t token_tile = GGUF_TOKENS_PER_TILE * cfg.token_groups * cfg.token_local / cfg.row_blocks;
-        const size_t tail_rows = rows % token_tile;
-        return rows > token_tile && rows <= 1024 && tail_rows > 0 && tail_rows <= 32;
+        return has_stage(tail_gemm_stages[fmt]) && gguf_ocl_gemm_uses_tail(rows, pick_ocl_gemm_config(params));
     }
 
     Stage::Ptr& compact_gemm_stage(bool full = false) {
