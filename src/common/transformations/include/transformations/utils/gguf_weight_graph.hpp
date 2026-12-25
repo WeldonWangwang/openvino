@@ -135,6 +135,18 @@ public:
     bool has_evaluate() const override;
     bool evaluate(TensorVector& outputs, const TensorVector& inputs) const override;
     bool constant_fold(OutputVector&, const OutputVector&) override;
+    uint32_t get_gguf_type() const {
+        return m_type;
+    }
+    bool has_column_selection() const {
+        return !m_columns.empty();
+    }
+    const Shape& get_source_shape() const {
+        return m_shape;
+    }
+    const std::vector<int64_t>& get_columns() const {
+        return m_columns;
+    }
     element::Type get_compatibility_weight_type() const;
     std::shared_ptr<Node> materialize() const;
 
